@@ -2,8 +2,8 @@ add_library(kerlico-anytls STATIC
   anytls.cpp
 )
 target_link_libraries(kerlico-anytls
-  PUBLIC kerlico-core kerlico-outbound
-  PRIVATE kerlico-crypto kerlico-ssl pthread)
+  PRIVATE kerlico-crypto kerlico-ssl pthread
+  PUBLIC kerlico-outbound)
 target_include_directories(kerlico-anytls
   PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include
   PUBLIC ${CMAKE_SOURCE_DIR}/src)

@@ -24,7 +24,6 @@ namespace {
 
 constexpr uint8_t kCmdSyn = 1;
 constexpr uint8_t kCmdPsh = 2;
-constexpr uint8_t kCmdFin = 3;
 constexpr uint8_t kCmdSettings = 4;
 constexpr uint8_t kCmdSynAck = 7;
 constexpr uint8_t kCmdServerSettings = 10;
@@ -251,9 +250,6 @@ int main() {
         assert(client.authenticate("wrong"));
         const std::vector<uint8_t> payload = {'x'};
         assert(client.open_stream(1, echo_port, payload));
-        struct timeval tv{2, 0};
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        (void)fd;
         // The read times out or the server drops the TLS connection.
         auto reply = client.read_reply(1, 1);
         assert(reply.empty());
