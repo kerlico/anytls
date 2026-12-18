@@ -188,12 +188,31 @@ AnyTlsInbound::~AnyTlsInbound() {
     if (ctx_) SSL_CTX_free(ctx_);
 }
 
-void AnyTlsInbound::add_user(const AnyTlsAccount& account) {
+bool AnyTlsInbound::add_user(const AnyTlsAccount& account) {
+    if (account.email.empty() || account.password.empty()) return false;
     std::vector<uint8_t> digest(SHA256_DIGEST_LENGTH);
     SHA256(reinterpret_cast<const uint8_t*>(account.password.data()), account.password.size(),
            digest.data());
     std::lock_guard<std::mutex> lock(accounts_mutex_);
+    for (auto it = hashed_.begin(); it != hashed_.end();) {
+        it = (it->second == account.email) ? hashed_.erase(it) : std::next(it);
+    }
     hashed_[digest] = account.email;
+    return true;
+}
+
+bool AnyTlsInbound::remove_user(const std::string& email) {
+    std::lock_guard<std::mutex> lock(accounts_mutex_);
+    bool removed = false;
+    for (auto it = hashed_.begin(); it != hashed_.end();) {
+        if (it->second == email) {
+            it = hashed_.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
 }
 
 bool AnyTlsInbound::listen(const std::string& address, uint16_t port,

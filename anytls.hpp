@@ -42,7 +42,8 @@ public:
     // `cert_pem` and `key_pem` are the TLS identity.
     bool listen(const std::string& address, uint16_t port, const std::string& cert_pem,
                 const std::string& key_pem);
-    void add_user(const AnyTlsAccount& account);
+    bool add_user(const AnyTlsAccount& account);
+    bool remove_user(const std::string& email);
 
 private:
     void serve();
