@@ -623,7 +623,7 @@ void test_wire_compat_multiplex_and_uot(uint16_t tls_port, uint16_t echo_port) {
                     uint16_t src_port =
                         static_cast<uint16_t>((uint16_t(rx_uot[5]) << 8) | rx_uot[6]);
                     uint16_t dlen = static_cast<uint16_t>((uint16_t(rx_uot[7]) << 8) | rx_uot[8]);
-                    if (rx_uot.size() < 9 + dlen) break;
+                    if (rx_uot.size() < static_cast<size_t>(9 + dlen)) break;
                     std::string payload(reinterpret_cast<const char*>(rx_uot.data() + 9), dlen);
                     if (src_port == udp1_port) {
                         assert(payload == "U1:alpha");
