@@ -1,5 +1,7 @@
 add_library(kerlico-anytls STATIC
   anytls.cpp
+  wire.cpp
+  shadowtls.cpp
 )
 target_link_libraries(kerlico-anytls
   PRIVATE kerlico-crypto kerlico-ssl pthread
@@ -24,5 +26,6 @@ endif()
 add_executable(anytls_tests tests/anytls.cpp)
 target_link_libraries(anytls_tests PRIVATE kerlico-anytls kerlico-crypto kerlico-ssl)
 target_compile_definitions(anytls_tests PRIVATE
-  KERLICO_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  KERLICO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  KERLICO_BINARY_DIR="${CMAKE_BINARY_DIR}")
 add_test(NAME anytls COMMAND anytls_tests)

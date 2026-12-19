@@ -1,0 +1,205 @@
+#pragma once
+
+#include "anytls.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <sys/types.h>
+#include <vector>
+
+namespace kerlico::anytls_internal {
+
+enum Command : uint8_t {
+    CmdWaste = 0,
+    CmdSyn = 1,
+    CmdPsh = 2,
+    CmdFin = 3,
+    CmdSettings = 4,
+    CmdAlert = 5,
+    CmdUpdatePaddingScheme = 6,
+    CmdSynAck = 7,
+    CmdHeartRequest = 8,
+    CmdHeartResponse = 9,
+    CmdServerSettings = 10,
+};
+
+constexpr size_t kFrameHeaderSize = 7;
+constexpr size_t kMaxFrameData = 0xFFFF;
+constexpr size_t kMaxTlsPlain = 16384;
+constexpr int kHandshakeTimeoutMs = 10000;
+
+constexpr std::string_view kUotV2Host = "sp.v2.udp-over-tcp.arpa";
+constexpr std::string_view kUotV1Host = "sp.udp-over-tcp.arpa";
+constexpr std::string_view kUotV1AltHost = "sp.v1.udp-over-tcp.arpa";
+
+constexpr std::string_view kDefaultPaddingScheme =
+    "stop=8\n"
+    "0=30-30\n"
+    "1=100-400\n"
+    "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n"
+    "3=9-9,500-1000\n"
+    "4=500-1000\n"
+    "5=500-1000\n"
+    "6=500-1000\n"
+    "7=500-1000";
+
+constexpr std::string_view kDefaultPaddingMd5 = "75cff2ad89aadf5e257059ee571ebe11";
+
+struct FrameHeader {
+    uint8_t command{0};
+    uint32_t stream_id{0};
+    uint16_t length{0};
+};
+
+// Socket helpers.
+void set_tcp_defaults(int fd);
+void set_socket_timeouts(int fd, int timeout_ms);
+ssize_t fd_read_some(int fd, uint8_t* buf, size_t len);
+bool fd_read_exact(int fd, uint8_t* buf, size_t len);
+bool fd_write_all(int fd, const uint8_t* data, size_t len);
+int bind_tcp_listener(const std::string& address, uint16_t port);
+int dial_tcp_host(const std::string& host, uint16_t port, const DnsResolver* dns,
+                  int timeout_ms = kHandshakeTimeoutMs);
+std::string strip_ipv6_brackets(const std::string& host);
+
+// SHA-256 helper.
+std::array<uint8_t, 32> sha256_bytes(const void* data, size_t len);
+
+// Frame encoding & key=value map helpers.
+std::array<uint8_t, kFrameHeaderSize> encode_frame_header(uint8_t cmd, uint32_t sid, uint16_t len);
+void append_frame(std::vector<uint8_t>& out, uint8_t cmd, uint32_t sid, const uint8_t* data,
+                  size_t len);
+void append_psh_frames(std::vector<uint8_t>& out, uint32_t sid, const uint8_t* data, size_t len);
+std::map<std::string, std::string> parse_string_map(const uint8_t* data, size_t len);
+std::optional<int64_t> parse_go_int(const std::string& text);
+
+// SOCKS (1, 4, 3) and sing UoT AddrParser (0, 1, 2) target address codecs.
+enum class AddrFamily { Socks, Uot };
+
+enum class DecodeStatus { Ok, NeedMore, Invalid };
+
+struct DecodedTarget {
+    std::string host;
+    uint16_t port{0};
+    size_t consumed{0};
+};
+
+bool encode_target_addr(const std::string& host, uint16_t port, AddrFamily family,
+                        std::vector<uint8_t>& out);
+DecodeStatus decode_target_addr(const uint8_t* data, size_t len, AddrFamily family,
+                                DecodedTarget& out);
+
+// Padding scheme (compatible with anytls-go / mihomo padding.DefaultPaddingScheme).
+constexpr int64_t kPaddingCheckMark = -1;
+
+struct PaddingSizeEntry {
+    bool is_check{false};
+    int64_t min_val{0};
+    int64_t max_val{0};
+};
+
+struct PaddingScheme {
+    std::vector<uint8_t> raw;
+    std::string md5;
+    uint32_t stop{8};
+    std::map<uint32_t, std::vector<PaddingSizeEntry>> packets;
+
+    static std::optional<PaddingScheme> parse(const uint8_t* data, size_t len);
+    static PaddingScheme default_scheme();
+    std::vector<int64_t> record_sizes(uint32_t pkt) const;
+};
+
+class PaddingSchemeCell {
+public:
+    explicit PaddingSchemeCell(PaddingScheme initial = PaddingScheme::default_scheme());
+    std::shared_ptr<const PaddingScheme> load() const;
+    bool update(const uint8_t* data, size_t len);
+
+private:
+    mutable std::mutex mutex_;
+    std::shared_ptr<const PaddingScheme> current_;
+};
+
+// Abstract carrier stream underneath AnyTLS auth & session frames.
+// Concurrent `read_*` (single reader thread) and `write_*` (multiple stream threads)
+// are safe on all implementations.
+class TransportIo {
+public:
+    virtual ~TransportIo() = default;
+
+    virtual ssize_t read_some(uint8_t* buf, size_t cap) = 0;
+    bool read_exact(uint8_t* buf, size_t len);
+
+    virtual bool write_all(const uint8_t* data, size_t len) = 0;
+    virtual void close() = 0;
+    virtual void clear_read_timeout() = 0;
+
+    bool read_frame_header(FrameHeader& hdr);
+    bool send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, size_t len);
+    bool send_psh_data(uint32_t sid, const uint8_t* data, size_t len);
+};
+
+// Emits a client packet sliced/padded into records according to `sizes`.
+bool emit_padded_packet(TransportIo& transport, const uint8_t* packet, size_t len,
+                        const std::vector<int64_t>& sizes);
+
+// Raw TCP transport (used after ShadowTLS v1 handshake completes).
+class PlainTcpTransport final : public TransportIo {
+public:
+    PlainTcpTransport(int fd, std::vector<uint8_t> initial_read = {});
+    ~PlainTcpTransport() override;
+
+    ssize_t read_some(uint8_t* buf, size_t cap) override;
+    bool write_all(const uint8_t* data, size_t len) override;
+    void close() override;
+    void clear_read_timeout() override;
+
+private:
+    int fd_{-1};
+    std::atomic<bool> closed_{false};
+    std::vector<uint8_t> prebuf_;
+    size_t prebuf_pos_{0};
+    std::mutex write_mutex_;
+};
+
+// BoringSSL TLS 1.2/1.3 transport backed by a memory BIO pair so concurrent
+// reads and writes never touch `SSL*` simultaneously and socket I/O never
+// blocks behind the SSL state lock.
+class TlsTransport final : public TransportIo {
+public:
+    ~TlsTransport() override;
+
+    static std::shared_ptr<TlsTransport> accept_server(int fd, SSL_CTX* server_ctx);
+    static std::shared_ptr<TlsTransport> connect_client(int fd, const AnyTlsLandingConfig& cfg);
+
+    ssize_t read_some(uint8_t* buf, size_t cap) override;
+    bool write_all(const uint8_t* data, size_t len) override;
+    void close() override;
+    void clear_read_timeout() override;
+
+private:
+    TlsTransport(int fd, SSL* ssl, BIO* rbio, BIO* wbio, SSL_CTX* owned_ctx);
+    bool run_handshake(bool is_server);
+    bool flush_wbio_locked(std::vector<uint8_t>& out);
+
+    int fd_{-1};
+    SSL* ssl_{nullptr};
+    BIO* rbio_{nullptr};
+    BIO* wbio_{nullptr};
+    SSL_CTX* owned_ctx_{nullptr};
+    std::atomic<bool> closed_{false};
+
+    // Lock hierarchy: `write_mutex_` is ALWAYS acquired before `ssl_mutex_` when both are needed.
+    std::mutex write_mutex_;
+    std::mutex ssl_mutex_;
+};
+
+}  // namespace kerlico::anytls_internal
