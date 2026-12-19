@@ -22,6 +22,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <deque>
 #include <poll.h>
 #include <sys/socket.h>
 #include <thread>
@@ -1666,9 +1667,58 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
 
         struct PwHashState {
             HmacSha1 digest;
-            std::optional<std::array<uint8_t, 8>> current;
-            std::optional<std::array<uint8_t, 8>> previous;
+            std::deque<std::array<uint8_t, 8>> recent_tags;
+            uint8_t hdr_buf[5]{};
+            size_t hdr_have{0};
+            size_t body_rem{0};
+            bool tls_sync{true};
+
             explicit PwHashState(const std::string& pw) : digest(pw) {}
+
+            void push_tag(const std::array<uint8_t, 8>& t) {
+                if (!recent_tags.empty() && recent_tags.back() == t) return;
+                if (recent_tags.size() >= 16) recent_tags.pop_front();
+                recent_tags.push_back(t);
+            }
+
+            void feed(const uint8_t* data, size_t len) {
+                size_t pos = 0;
+                while (pos < len) {
+                    if (!tls_sync) {
+                        digest.update(data + pos, len - pos);
+                        push_tag(digest.tag8());
+                        return;
+                    }
+                    if (body_rem > 0) {
+                        size_t take = std::min(body_rem, len - pos);
+                        digest.update(data + pos, take);
+                        pos += take;
+                        body_rem -= take;
+                        if (body_rem == 0) {
+                            push_tag(digest.tag8());
+                        }
+                        continue;
+                    }
+                    size_t take = std::min<size_t>(5 - hdr_have, len - pos);
+                    std::memcpy(hdr_buf + hdr_have, data + pos, take);
+                    digest.update(data + pos, take);
+                    hdr_have += take;
+                    pos += take;
+                    if (hdr_have == 5) {
+                        hdr_have = 0;
+                        if (!looks_like_tls_record_header(hdr_buf)) {
+                            tls_sync = false;
+                            push_tag(digest.tag8());
+                        } else {
+                            body_rem = (size_t(hdr_buf[3]) << 8) | size_t(hdr_buf[4]);
+                            if (body_rem == 0) {
+                                push_tag(digest.tag8());
+                            }
+                        }
+                    }
+                }
+                push_tag(digest.tag8());
+            }
         };
 
         std::mutex hash_mutex;
@@ -1699,10 +1749,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                 if (stop_down.load(std::memory_order_acquire)) break;
                 if (!fd_write_all(client_fd, buf, static_cast<size_t>(n))) break;
                 for (auto& st : states) {
-                    st.digest.update(buf, static_cast<size_t>(n));
-                    auto t = st.digest.tag8();
-                    st.previous = st.current;
-                    st.current = t;
+                    st.feed(buf, static_cast<size_t>(n));
                 }
             }
         });
@@ -1749,16 +1796,13 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                     std::lock_guard<std::mutex> lock(hash_mutex);
                     bool matched = false;
                     for (const auto& st : states) {
-                        if (st.current.has_value() &&
-                            CRYPTO_memcmp(st.current->data(), proof, 8) == 0) {
-                            matched = true;
-                            break;
+                        for (auto it = st.recent_tags.rbegin(); it != st.recent_tags.rend(); ++it) {
+                            if (CRYPTO_memcmp(it->data(), proof, 8) == 0) {
+                                matched = true;
+                                break;
+                            }
                         }
-                        if (st.previous.has_value() &&
-                            CRYPTO_memcmp(st.previous->data(), proof, 8) == 0) {
-                            matched = true;
-                            break;
-                        }
+                        if (matched) break;
                     }
                     if (matched) {
                         authenticated.store(true, std::memory_order_release);
