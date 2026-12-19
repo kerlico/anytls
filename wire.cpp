@@ -1,4 +1,5 @@
 #include "wire.hpp"
+#include "../../core/socket_tune.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -110,12 +111,7 @@ bool load_ca_pem_into_store(X509_STORE* store, const std::string& ca_pem) {
 
 void set_tcp_defaults(int fd) {
     if (fd < 0) return;
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-#endif
-    int nodelay = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
+    kerlico::tune_tcp_socket(fd);
     int keepalive = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof keepalive);
 }
