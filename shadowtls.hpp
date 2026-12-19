@@ -42,6 +42,9 @@ std::optional<std::string> extract_client_hello_sni(const std::vector<uint8_t>& 
 std::optional<std::string> find_shadowtls_v3_password(
     const std::vector<uint8_t>& record, const std::vector<std::string>& passwords);
 
+// Word-at-a-time 32-byte repeating XOR used by ShadowTLS v3 handshake record obfuscation.
+void apply_v3_xor(uint8_t* bytes, size_t len, const std::array<uint8_t, 32>& mask);
+
 // ShadowTLS v2 post-handshake transport: TLS ApplicationData (type 23, version 0x0303)
 // record framing, prepending the 8-byte transcript HMAC proof on the client's first write.
 class ShadowTlsV2Transport final : public TransportIo {
@@ -51,20 +54,24 @@ public:
     ~ShadowTlsV2Transport() override;
 
     ssize_t read_some(uint8_t* buf, size_t cap) override;
-    bool write_all(const uint8_t* data, size_t len) override;
     void close() override;
     void clear_read_timeout() override;
+
+protected:
+    bool write_locked(const uint8_t* data, size_t len) override;
 
 private:
     int fd_{-1};
     std::atomic<bool> closed_{false};
     std::vector<uint8_t> prebuf_;
     size_t prebuf_pos_{0};
+    std::vector<uint8_t> rx_wire_;
+    size_t rx_pos_{0};
+    size_t rx_len_{0};
     uint8_t head_[5]{};
     size_t head_used_{0};
     size_t record_left_{0};
 
-    std::mutex write_mutex_;
     std::optional<std::array<uint8_t, 8>> first_write_proof_;
 };
 
@@ -78,19 +85,25 @@ public:
     ~ShadowTlsV3Transport() override;
 
     ssize_t read_some(uint8_t* buf, size_t cap) override;
-    bool write_all(const uint8_t* data, size_t len) override;
     void close() override;
     void clear_read_timeout() override;
+
+protected:
+    bool write_locked(const uint8_t* data, size_t len) override;
 
 private:
     int fd_{-1};
     std::atomic<bool> closed_{false};
     HmacSha1 read_mac_;
     std::optional<HmacSha1> ignore_mac_;
-    std::vector<uint8_t> prebuf_;
-    size_t prebuf_pos_{0};
+    std::vector<uint8_t> rx_buf_;
+    size_t rx_buf_pos_{0};
+    size_t rx_buf_len_{0};
+    std::vector<uint8_t> rx_wire_;
+    bool active_in_rx_buf_{false};
+    size_t active_pos_{0};
+    size_t active_end_{0};
 
-    std::mutex write_mutex_;
     HmacSha1 write_mac_;
 };
 

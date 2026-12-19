@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace kerlico::anytls_internal {
@@ -157,6 +158,44 @@ bool fd_write_all(int fd, const uint8_t* data, size_t len) {
         }
         if (n == 0) return false;
         done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool fd_writev_all(int fd, const uint8_t* hdr, size_t hdr_len, const uint8_t* body,
+                   size_t body_len) {
+    iovec iov[2]{};
+    int iov_cnt = 0;
+    if (hdr_len > 0) {
+        iov[iov_cnt].iov_base = const_cast<uint8_t*>(hdr);
+        iov[iov_cnt].iov_len = hdr_len;
+        ++iov_cnt;
+    }
+    if (body_len > 0) {
+        iov[iov_cnt].iov_base = const_cast<uint8_t*>(body);
+        iov[iov_cnt].iov_len = body_len;
+        ++iov_cnt;
+    }
+    int cur = 0;
+    while (cur < iov_cnt) {
+        msghdr msg{};
+        msg.msg_iov = &iov[cur];
+        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(iov_cnt - cur);
+        ssize_t n = ::sendmsg(fd, &msg, send_flags());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        size_t written = static_cast<size_t>(n);
+        while (cur < iov_cnt && written >= iov[cur].iov_len) {
+            written -= iov[cur].iov_len;
+            ++cur;
+        }
+        if (cur < iov_cnt && written > 0) {
+            iov[cur].iov_base = static_cast<uint8_t*>(iov[cur].iov_base) + written;
+            iov[cur].iov_len -= written;
+        }
     }
     return true;
 }
@@ -528,6 +567,12 @@ bool TransportIo::read_exact(uint8_t* buf, size_t len) {
     return true;
 }
 
+bool TransportIo::write_all(const uint8_t* data, size_t len) {
+    if (len == 0) return true;
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    return write_locked(data, len);
+}
+
 bool TransportIo::read_frame_header(FrameHeader& hdr) {
     uint8_t raw[kFrameHeaderSize];
     if (!read_exact(raw, sizeof raw)) return false;
@@ -540,24 +585,49 @@ bool TransportIo::read_frame_header(FrameHeader& hdr) {
 
 bool TransportIo::send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, size_t len) {
     if (len > kMaxFrameData) return false;
-    std::vector<uint8_t> buf;
-    buf.reserve(kFrameHeaderSize + len);
-    append_frame(buf, cmd, sid, data, len);
-    return write_all(buf.data(), buf.size());
+    auto hdr = encode_frame_header(cmd, sid, static_cast<uint16_t>(len));
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    if (len == 0) {
+        return write_locked(hdr.data(), hdr.size());
+    }
+    const size_t total = kFrameHeaderSize + len;
+    if (tx_scratch_.size() < total) {
+        tx_scratch_.resize(total);
+    }
+    std::memcpy(tx_scratch_.data(), hdr.data(), kFrameHeaderSize);
+    if (data != nullptr) {
+        std::memcpy(tx_scratch_.data() + kFrameHeaderSize, data, len);
+    } else {
+        std::memset(tx_scratch_.data() + kFrameHeaderSize, 0, len);
+    }
+    return write_locked(tx_scratch_.data(), total);
 }
 
 bool TransportIo::send_psh_data(uint32_t sid, const uint8_t* data, size_t len) {
     if (len == 0) return true;
-    std::vector<uint8_t> buf;
-    buf.reserve(len + ((len / kMaxFrameData) + 1) * kFrameHeaderSize);
-    append_psh_frames(buf, sid, data, len);
-    return write_all(buf.data(), buf.size());
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    if (tx_scratch_.size() < kMaxTlsPlain) {
+        tx_scratch_.resize(kMaxTlsPlain);
+    }
+    size_t offset = 0;
+    while (offset < len) {
+        const size_t chunk = std::min<size_t>(kMaxCoalescedPshData, len - offset);
+        auto hdr = encode_frame_header(CmdPsh, sid, static_cast<uint16_t>(chunk));
+        std::memcpy(tx_scratch_.data(), hdr.data(), kFrameHeaderSize);
+        std::memcpy(tx_scratch_.data() + kFrameHeaderSize, data + offset, chunk);
+        if (!write_locked(tx_scratch_.data(), kFrameHeaderSize + chunk)) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
 }
 
 bool emit_padded_packet(TransportIo& transport, const uint8_t* packet, size_t len,
                         const std::vector<int64_t>& sizes) {
     const uint8_t* rest = packet;
     size_t rest_len = len;
+    std::vector<uint8_t> rec;
 
     for (int64_t s : sizes) {
         if (s == kPaddingCheckMark) {
@@ -577,25 +647,25 @@ bool emit_padded_packet(TransportIo& transport, const uint8_t* packet, size_t le
                 static_cast<int64_t>(kFrameHeaderSize);
             if (pad > 0) {
                 size_t pad_len = static_cast<size_t>(pad);
-                std::vector<uint8_t> rec;
-                rec.reserve(rest_len + kFrameHeaderSize + pad_len);
-                rec.insert(rec.end(), rest, rest + rest_len);
+                size_t total = rest_len + kFrameHeaderSize + pad_len;
+                if (rec.size() < total) rec.resize(total);
+                std::memcpy(rec.data(), rest, rest_len);
                 auto hdr = encode_frame_header(CmdWaste, 0, static_cast<uint16_t>(pad_len));
-                rec.insert(rec.end(), hdr.begin(), hdr.end());
-                rec.resize(rec.size() + pad_len, 0);
-                if (!transport.write_all(rec.data(), rec.size())) return false;
+                std::memcpy(rec.data() + rest_len, hdr.data(), kFrameHeaderSize);
+                std::memset(rec.data() + rest_len + kFrameHeaderSize, 0, pad_len);
+                if (!transport.write_all(rec.data(), total)) return false;
             } else {
                 if (!transport.write_all(rest, rest_len)) return false;
             }
             rest = nullptr;
             rest_len = 0;
         } else {
-            std::vector<uint8_t> rec;
-            rec.reserve(kFrameHeaderSize + size);
+            size_t total = kFrameHeaderSize + size;
+            if (rec.size() < total) rec.resize(total);
             auto hdr = encode_frame_header(CmdWaste, 0, static_cast<uint16_t>(size));
-            rec.insert(rec.end(), hdr.begin(), hdr.end());
-            rec.resize(rec.size() + size, 0);
-            if (!transport.write_all(rec.data(), rec.size())) return false;
+            std::memcpy(rec.data(), hdr.data(), kFrameHeaderSize);
+            std::memset(rec.data() + kFrameHeaderSize, 0, size);
+            if (!transport.write_all(rec.data(), total)) return false;
         }
     }
 
@@ -608,7 +678,7 @@ bool emit_padded_packet(TransportIo& transport, const uint8_t* packet, size_t le
 // ------------------------------------------------------ PlainTcpTransport ---
 
 PlainTcpTransport::PlainTcpTransport(int fd, std::vector<uint8_t> initial_read)
-    : fd_(fd), prebuf_(std::move(initial_read)) {}
+    : fd_(fd), rx_buf_(std::move(initial_read)), rx_pos_(0), rx_len_(rx_buf_.size()) {}
 
 PlainTcpTransport::~PlainTcpTransport() {
     close();
@@ -620,25 +690,29 @@ PlainTcpTransport::~PlainTcpTransport() {
 
 ssize_t PlainTcpTransport::read_some(uint8_t* buf, size_t cap) {
     if (cap == 0) return 0;
-    if (prebuf_pos_ < prebuf_.size()) {
-        size_t n = std::min(cap, prebuf_.size() - prebuf_pos_);
-        std::memcpy(buf, prebuf_.data() + prebuf_pos_, n);
-        prebuf_pos_ += n;
-        if (prebuf_pos_ == prebuf_.size()) {
-            prebuf_.clear();
-            prebuf_.shrink_to_fit();
-            prebuf_pos_ = 0;
-        }
+    if (rx_pos_ < rx_len_) {
+        size_t n = std::min(cap, rx_len_ - rx_pos_);
+        std::memcpy(buf, rx_buf_.data() + rx_pos_, n);
+        rx_pos_ += n;
         return static_cast<ssize_t>(n);
     }
     if (closed_.load(std::memory_order_acquire)) return 0;
-    return fd_read_some(fd_, buf, cap);
+    if (cap >= kTransportRxBufSize) {
+        return fd_read_some(fd_, buf, cap);
+    }
+    if (rx_buf_.size() < kTransportRxBufSize) {
+        rx_buf_.resize(kTransportRxBufSize);
+    }
+    ssize_t got = fd_read_some(fd_, rx_buf_.data(), kTransportRxBufSize);
+    if (got <= 0) return got;
+    size_t n = std::min(cap, static_cast<size_t>(got));
+    std::memcpy(buf, rx_buf_.data(), n);
+    rx_pos_ = n;
+    rx_len_ = static_cast<size_t>(got);
+    return static_cast<ssize_t>(n);
 }
 
-bool PlainTcpTransport::write_all(const uint8_t* data, size_t len) {
-    if (len == 0) return true;
-    if (closed_.load(std::memory_order_acquire)) return false;
-    std::lock_guard<std::mutex> lock(write_mutex_);
+bool PlainTcpTransport::write_locked(const uint8_t* data, size_t len) {
     if (closed_.load(std::memory_order_acquire)) return false;
     return fd_write_all(fd_, data, len);
 }
@@ -681,36 +755,39 @@ TlsTransport::~TlsTransport() {
     }
 }
 
-bool TlsTransport::flush_wbio_locked(std::vector<uint8_t>& out) {
-    out.clear();
+bool TlsTransport::flush_wbio_locked(std::vector<uint8_t>& out, size_t& out_len) {
+    out_len = 0;
     size_t pending = ::BIO_ctrl_pending(wbio_);
     if (pending == 0) return true;
-    out.resize(pending);
+    if (out.size() < pending) {
+        out.resize(pending);
+    }
     int got = ::BIO_read(wbio_, out.data(), static_cast<int>(pending));
     if (got <= 0) {
-        out.clear();
         return false;
     }
-    out.resize(static_cast<size_t>(got));
+    out_len = static_cast<size_t>(got);
     return true;
 }
 
 bool TlsTransport::run_handshake(bool is_server) {
     uint8_t raw[16 * 1024];
-    std::vector<uint8_t> to_send;
 
     for (;;) {
         int rc = 0;
         int err = 0;
+        size_t send_len = 0;
         {
-            std::lock_guard<std::mutex> slock(ssl_mutex_);
-            rc = is_server ? SSL_accept(ssl_) : SSL_connect(ssl_);
-            if (rc != 1) err = SSL_get_error(ssl_, rc);
-            if (!flush_wbio_locked(to_send)) return false;
-        }
-        if (!to_send.empty()) {
             std::lock_guard<std::mutex> wlock(write_mutex_);
-            if (!fd_write_all(fd_, to_send.data(), to_send.size())) return false;
+            {
+                std::lock_guard<std::mutex> slock(ssl_mutex_);
+                rc = is_server ? SSL_accept(ssl_) : SSL_connect(ssl_);
+                if (rc != 1) err = SSL_get_error(ssl_, rc);
+                if (!flush_wbio_locked(tx_sealed_, send_len)) return false;
+            }
+            if (send_len > 0 && !fd_write_all(fd_, tx_sealed_.data(), send_len)) {
+                return false;
+            }
         }
         if (rc == 1) return true;
 
@@ -870,14 +947,13 @@ ssize_t TlsTransport::read_some(uint8_t* buf, size_t cap) {
         }
 
         if (has_control_tx) {
-            std::vector<uint8_t> control_bytes;
             std::lock_guard<std::mutex> wlock(write_mutex_);
+            size_t control_len = 0;
             {
                 std::lock_guard<std::mutex> slock(ssl_mutex_);
-                if (ssl_) flush_wbio_locked(control_bytes);
+                if (ssl_) flush_wbio_locked(tx_sealed_, control_len);
             }
-            if (!control_bytes.empty() &&
-                !fd_write_all(fd_, control_bytes.data(), control_bytes.size())) {
+            if (control_len > 0 && !fd_write_all(fd_, tx_sealed_.data(), control_len)) {
                 close();
                 return -1;
             }
@@ -903,17 +979,13 @@ ssize_t TlsTransport::read_some(uint8_t* buf, size_t cap) {
     }
 }
 
-bool TlsTransport::write_all(const uint8_t* data, size_t len) {
-    if (len == 0) return true;
+bool TlsTransport::write_locked(const uint8_t* data, size_t len) {
     if (closed_.load(std::memory_order_acquire)) return false;
 
-    std::lock_guard<std::mutex> wlock(write_mutex_);
-    if (closed_.load(std::memory_order_acquire)) return false;
-
-    std::vector<uint8_t> sealed;
     size_t offset = 0;
     while (offset < len) {
         size_t chunk = std::min<size_t>(kMaxTlsPlain, len - offset);
+        size_t sealed_len = 0;
         {
             std::lock_guard<std::mutex> slock(ssl_mutex_);
             if (!ssl_) return false;
@@ -923,9 +995,9 @@ bool TlsTransport::write_all(const uint8_t* data, size_t len) {
                 return false;
             }
             offset += static_cast<size_t>(w);
-            if (!flush_wbio_locked(sealed)) return false;
+            if (!flush_wbio_locked(tx_sealed_, sealed_len)) return false;
         }
-        if (!sealed.empty() && !fd_write_all(fd_, sealed.data(), sealed.size())) {
+        if (sealed_len > 0 && !fd_write_all(fd_, tx_sealed_.data(), sealed_len)) {
             close();
             return false;
         }

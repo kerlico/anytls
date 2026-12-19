@@ -8,6 +8,8 @@
 //      transparent fallback of unauthenticated TLS clients to the handshake server.
 
 #include "../anytls.hpp"
+#include "../shadowtls.hpp"
+#include "../wire.hpp"
 
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -877,6 +879,107 @@ void test_shadowtls_all_versions(uint16_t echo_port, const std::string& cert_pem
 
 }  // namespace
 
+void test_apply_v3_xor_alignments_and_lengths() {
+    std::array<uint8_t, 32> mask{};
+    for (size_t i = 0; i < mask.size(); ++i) {
+        mask[i] = static_cast<uint8_t>(0xA5 ^ (i * 19 + 7));
+    }
+
+    std::vector<uint8_t> arena(16 + 17003, 0);
+    for (size_t align = 0; align < 16; ++align) {
+        for (size_t len = 0; len <= 259; ++len) {
+            auto orig = make_pattern(len, static_cast<uint8_t>(align * 13 + len));
+            std::memcpy(arena.data() + align, orig.data(), len);
+            anytls_internal::apply_v3_xor(arena.data() + align, len, mask);
+            for (size_t i = 0; i < len; ++i) {
+                uint8_t expected = orig[i] ^ mask[i & 31];
+                assert(arena[align + i] == expected);
+            }
+            // Round-trip XOR restores original bytes.
+            anytls_internal::apply_v3_xor(arena.data() + align, len, mask);
+            if (len > 0) {
+                assert(std::memcmp(arena.data() + align, orig.data(), len) == 0);
+            }
+        }
+    }
+
+    // Also test a 17,003-byte unaligned payload (typical full TLS 1.3 Certificate record).
+    const size_t big_len = 17003;
+    auto big_orig = make_pattern(big_len, 0x7E);
+    std::memcpy(arena.data() + 3, big_orig.data(), big_len);
+    anytls_internal::apply_v3_xor(arena.data() + 3, big_len, mask);
+    for (size_t i = 0; i < big_len; ++i) {
+        assert(arena[3 + i] == (big_orig[i] ^ mask[i & 31]));
+    }
+}
+
+void test_coalesced_frames_and_ring_backpressure(uint16_t tls_port, uint16_t echo_port) {
+    // 1. Verify server `send_psh_data` chunks large payloads to <= 16377 (`kMaxTlsPlain - 7`)
+    //    bytes so each CmdPsh frame fits cleanly inside a single 16 KiB TLS record.
+    {
+        TestClient client(tls_port);
+        assert(client.valid());
+        assert(client.authenticate("secret"));
+        auto payload = make_pattern(48 * 1024, 0x42);
+        assert(client.open_stream(1, echo_port, payload));
+
+        struct timeval tv{5, 0};
+        ::setsockopt(client.raw_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        std::vector<uint8_t> collected;
+        while (collected.size() < payload.size()) {
+            Frame f{};
+            std::vector<uint8_t> data;
+            assert(read_frame(client.raw_ssl(), f, data));
+            if (f.command == kCmdServerSettings || f.command == kCmdSynAck) continue;
+            assert(f.command == kCmdPsh && f.stream_id == 1);
+            assert(f.length <= anytls_internal::kMaxCoalescedPshData);
+            collected.insert(collected.end(), data.begin(), data.end());
+        }
+        assert(collected == payload);
+    }
+
+    // 2. Exercise `BoundedByteRing` > 1 MiB (`kStreamRxLimit`) backpressure, growth, and
+    //    wraparound with prime-sized reads across a 1.5 MiB full-duplex stream.
+    {
+        AnyTlsLandingConfig cfg;
+        cfg.address = "127.0.0.1";
+        cfg.port = tls_port;
+        cfg.password = "secret";
+        cfg.insecure = true;
+        auto land = make_anytls_landing(cfg);
+        auto stream = land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+        assert(stream != nullptr);
+
+        const size_t total_len = 1536 * 1024;  // 1.5 MiB > kStreamRxLimit (1 MiB)
+        auto big = make_pattern(total_len, 0x9D);
+        std::vector<uint8_t> received;
+        received.reserve(total_len);
+
+        std::thread writer([&]() {
+            // Write in odd chunks to exercise ring wraparound on both server and client streams.
+            size_t off = 0;
+            while (off < big.size()) {
+                size_t step = std::min<size_t>(19997, big.size() - off);
+                stream_write_all(*stream, big.data() + off, step);
+                off += step;
+            }
+        });
+
+        // Delay slightly so rx ring buffers fill and hit `kStreamRxLimit` backpressure,
+        // then drain using prime-sized buffers to exercise wraparound reads.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::vector<uint8_t> rbuf(7919);
+        while (received.size() < total_len) {
+            size_t want = std::min(rbuf.size(), total_len - received.size());
+            size_t n = stream->read(rbuf.data(), want);
+            assert(n > 0);
+            received.insert(received.end(), rbuf.data(), rbuf.data() + n);
+        }
+        writer.join();
+        assert(received == big);
+    }
+}
+
 int main() {
     uint16_t echo_port = start_echo();
     uint16_t tls_port = free_port();
@@ -922,6 +1025,10 @@ int main() {
 
     // AnyTLS + ShadowTLS v1, v2, and v3 (authenticated E2E TCP/UDP + unauthenticated TLS fallback).
     test_shadowtls_all_versions(echo_port, cert, key);
+
+    // 64-bit word-at-a-time ShadowTLS v3 XOR across all alignments/lengths + ring backpressure.
+    test_apply_v3_xor_alignments_and_lengths();
+    test_coalesced_frames_and_ring_backpressure(tls_port, echo_port);
 
     std::printf("anytls inbound + landing + shadowtls v1/v2/v3 end-to-end tests ok\n");
     return 0;

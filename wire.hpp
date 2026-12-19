@@ -34,6 +34,8 @@ enum Command : uint8_t {
 constexpr size_t kFrameHeaderSize = 7;
 constexpr size_t kMaxFrameData = 0xFFFF;
 constexpr size_t kMaxTlsPlain = 16384;
+constexpr size_t kMaxCoalescedPshData = kMaxTlsPlain - kFrameHeaderSize;
+constexpr size_t kTransportRxBufSize = 32 * 1024;
 constexpr int kHandshakeTimeoutMs = 10000;
 
 constexpr std::string_view kUotV2Host = "sp.v2.udp-over-tcp.arpa";
@@ -65,6 +67,8 @@ void set_socket_timeouts(int fd, int timeout_ms);
 ssize_t fd_read_some(int fd, uint8_t* buf, size_t len);
 bool fd_read_exact(int fd, uint8_t* buf, size_t len);
 bool fd_write_all(int fd, const uint8_t* data, size_t len);
+bool fd_writev_all(int fd, const uint8_t* hdr, size_t hdr_len, const uint8_t* body,
+                   size_t body_len);
 int bind_tcp_listener(const std::string& address, uint16_t port);
 int dial_tcp_host(const std::string& host, uint16_t port, const DnsResolver* dns,
                   int timeout_ms = kHandshakeTimeoutMs);
@@ -138,13 +142,20 @@ public:
     virtual ssize_t read_some(uint8_t* buf, size_t cap) = 0;
     bool read_exact(uint8_t* buf, size_t len);
 
-    virtual bool write_all(const uint8_t* data, size_t len) = 0;
+    bool write_all(const uint8_t* data, size_t len);
     virtual void close() = 0;
     virtual void clear_read_timeout() = 0;
 
     bool read_frame_header(FrameHeader& hdr);
     bool send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, size_t len);
     bool send_psh_data(uint32_t sid, const uint8_t* data, size_t len);
+
+protected:
+    // Invoked with `write_mutex_` held and `len > 0`.
+    virtual bool write_locked(const uint8_t* data, size_t len) = 0;
+
+    std::mutex write_mutex_;
+    std::vector<uint8_t> tx_scratch_;
 };
 
 // Emits a client packet sliced/padded into records according to `sizes`.
@@ -158,16 +169,18 @@ public:
     ~PlainTcpTransport() override;
 
     ssize_t read_some(uint8_t* buf, size_t cap) override;
-    bool write_all(const uint8_t* data, size_t len) override;
     void close() override;
     void clear_read_timeout() override;
+
+protected:
+    bool write_locked(const uint8_t* data, size_t len) override;
 
 private:
     int fd_{-1};
     std::atomic<bool> closed_{false};
-    std::vector<uint8_t> prebuf_;
-    size_t prebuf_pos_{0};
-    std::mutex write_mutex_;
+    std::vector<uint8_t> rx_buf_;
+    size_t rx_pos_{0};
+    size_t rx_len_{0};
 };
 
 // BoringSSL TLS 1.2/1.3 transport backed by a memory BIO pair so concurrent
@@ -181,14 +194,16 @@ public:
     static std::shared_ptr<TlsTransport> connect_client(int fd, const AnyTlsLandingConfig& cfg);
 
     ssize_t read_some(uint8_t* buf, size_t cap) override;
-    bool write_all(const uint8_t* data, size_t len) override;
     void close() override;
     void clear_read_timeout() override;
+
+protected:
+    bool write_locked(const uint8_t* data, size_t len) override;
 
 private:
     TlsTransport(int fd, SSL* ssl, BIO* rbio, BIO* wbio, SSL_CTX* owned_ctx);
     bool run_handshake(bool is_server);
-    bool flush_wbio_locked(std::vector<uint8_t>& out);
+    bool flush_wbio_locked(std::vector<uint8_t>& out, size_t& out_len);
 
     int fd_{-1};
     SSL* ssl_{nullptr};
@@ -197,9 +212,10 @@ private:
     SSL_CTX* owned_ctx_{nullptr};
     std::atomic<bool> closed_{false};
 
-    // Lock hierarchy: `write_mutex_` is ALWAYS acquired before `ssl_mutex_` when both are needed.
-    std::mutex write_mutex_;
+    // Lock hierarchy: `write_mutex_` (in TransportIo) is ALWAYS acquired before `ssl_mutex_`
+    // when both are needed; `tx_sealed_` is protected by `write_mutex_`.
     std::mutex ssl_mutex_;
+    std::vector<uint8_t> tx_sealed_;
 };
 
 }  // namespace kerlico::anytls_internal

@@ -114,21 +114,16 @@ std::array<uint8_t, 32> derive_v3_xor_key(const std::string& password,
     return out;
 }
 
-void apply_v3_xor(uint8_t* bytes, size_t len, const std::array<uint8_t, 32>& mask) {
-    for (size_t i = 0; i < len; ++i) {
-        bytes[i] ^= mask[i & 31];
-    }
-}
-
-bool verify_v3_record(HmacSha1& mac, const std::vector<uint8_t>& frame, bool chained) {
-    if (frame.size() < 5 + kShadowV3TagLen || frame[0] != kTlsApplicationData ||
-        frame[1] != 0x03 || frame[2] != 0x03) {
+bool verify_v3_record_parts(HmacSha1& mac, const uint8_t hdr[5], const uint8_t* body,
+                            size_t body_len, bool chained) {
+    if (body_len < kShadowV3TagLen || hdr[0] != kTlsApplicationData || hdr[1] != 0x03 ||
+        hdr[2] != 0x03) {
         return false;
     }
     HmacSha1 candidate(mac);
-    candidate.update(frame.data() + 5 + kShadowV3TagLen, frame.size() - (5 + kShadowV3TagLen));
+    candidate.update(body + kShadowV3TagLen, body_len - kShadowV3TagLen);
     auto expected = candidate.tag4();
-    if (CRYPTO_memcmp(expected.data(), frame.data() + 5, kShadowV3TagLen) != 0) {
+    if (CRYPTO_memcmp(expected.data(), body, kShadowV3TagLen) != 0) {
         return false;
     }
     if (chained) {
@@ -136,6 +131,11 @@ bool verify_v3_record(HmacSha1& mac, const std::vector<uint8_t>& frame, bool cha
     }
     mac = candidate;
     return true;
+}
+
+bool verify_v3_record(HmacSha1& mac, const std::vector<uint8_t>& frame, bool chained) {
+    if (frame.size() < 5 + kShadowV3TagLen) return false;
+    return verify_v3_record_parts(mac, frame.data(), frame.data() + 5, frame.size() - 5, chained);
 }
 
 bool sni_matches_allowlist(const std::optional<std::string>& sni,
@@ -776,9 +776,10 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
     bool cert_verify_seen = false;
     bool server_finished_seen = false;
     std::vector<uint8_t> hs_stream;
+    std::vector<uint8_t> frame;
+    std::vector<uint8_t> plain;
 
     while (!server_finished_seen) {
-        std::vector<uint8_t> frame;
         if (read_tls_record(fd, frame) != RecordReadResult::Ok) {
             ::close(fd);
             return nullptr;
@@ -810,7 +811,6 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
         }
 
         uint8_t inner_type = 0;
-        std::vector<uint8_t> plain;
         if (!server_aead.open_record(frame.data(), frame.size(), inner_type, plain)) {
             ::close(fd);
             return nullptr;
@@ -1125,6 +1125,45 @@ std::shared_ptr<TransportIo> connect_shadowtls_v1(int fd, const AnyTlsLandingCon
 
 }  // namespace
 
+void apply_v3_xor(uint8_t* bytes, size_t len, const std::array<uint8_t, 32>& mask) {
+    if (len == 0) return;
+
+    uint64_t m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+    std::memcpy(&m0, mask.data() + 0, 8);
+    std::memcpy(&m1, mask.data() + 8, 8);
+    std::memcpy(&m2, mask.data() + 16, 8);
+    std::memcpy(&m3, mask.data() + 24, 8);
+
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        std::memcpy(&w0, bytes + i + 0, 8);
+        std::memcpy(&w1, bytes + i + 8, 8);
+        std::memcpy(&w2, bytes + i + 16, 8);
+        std::memcpy(&w3, bytes + i + 24, 8);
+        w0 ^= m0;
+        w1 ^= m1;
+        w2 ^= m2;
+        w3 ^= m3;
+        std::memcpy(bytes + i + 0, &w0, 8);
+        std::memcpy(bytes + i + 8, &w1, 8);
+        std::memcpy(bytes + i + 16, &w2, 8);
+        std::memcpy(bytes + i + 24, &w3, 8);
+    }
+
+    const uint64_t mw[4] = {m0, m1, m2, m3};
+    for (size_t k = 0; i + 8 <= len; ++k, i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, bytes + i, 8);
+        w ^= mw[k];
+        std::memcpy(bytes + i, &w, 8);
+    }
+
+    for (; i < len; ++i) {
+        bytes[i] ^= mask[i & 31];
+    }
+}
+
 // --------------------------------------------------------------- HmacSha1 ---
 
 HmacSha1::HmacSha1(const std::string& password) {
@@ -1284,21 +1323,38 @@ ssize_t ShadowTlsV2Transport::read_some(uint8_t* buf, size_t cap) {
         std::memcpy(buf, prebuf_.data() + prebuf_pos_, n);
         prebuf_pos_ += n;
         if (prebuf_pos_ == prebuf_.size()) {
-            prebuf_.clear();
-            prebuf_.shrink_to_fit();
+            std::vector<uint8_t>().swap(prebuf_);
             prebuf_pos_ = 0;
         }
         return static_cast<ssize_t>(n);
     }
 
+    auto refill_rx = [this]() -> ssize_t {
+        if (closed_.load(std::memory_order_acquire)) return 0;
+        if (rx_wire_.size() < kTransportRxBufSize) {
+            rx_wire_.resize(kTransportRxBufSize);
+        }
+        ssize_t got = fd_read_some(fd_, rx_wire_.data(), kTransportRxBufSize);
+        if (got > 0) {
+            rx_pos_ = 0;
+            rx_len_ = static_cast<size_t>(got);
+        }
+        return got;
+    };
+
     while (record_left_ == 0) {
         if (closed_.load(std::memory_order_acquire)) return 0;
-        ssize_t n = fd_read_some(fd_, head_ + head_used_, 5 - head_used_);
-        if (n == 0) {
-            return (head_used_ == 0) ? 0 : -1;
+        if (rx_pos_ == rx_len_) {
+            ssize_t got = refill_rx();
+            if (got == 0) {
+                return (head_used_ == 0) ? 0 : -1;
+            }
+            if (got < 0) return -1;
         }
-        if (n < 0) return -1;
-        head_used_ += static_cast<size_t>(n);
+        size_t take = std::min<size_t>(5 - head_used_, rx_len_ - rx_pos_);
+        std::memcpy(head_ + head_used_, rx_wire_.data() + rx_pos_, take);
+        rx_pos_ += take;
+        head_used_ += take;
         if (head_used_ == 5) {
             head_used_ = 0;
             if (head_[0] == kTlsAlert) return 0;
@@ -1310,20 +1366,34 @@ ssize_t ShadowTlsV2Transport::read_some(uint8_t* buf, size_t cap) {
     }
 
     size_t want = std::min(cap, record_left_);
-    ssize_t n = fd_read_some(fd_, buf, want);
-    if (n <= 0) return -1;
-    record_left_ -= static_cast<size_t>(n);
-    return n;
+    if (rx_pos_ < rx_len_) {
+        size_t n = std::min(want, rx_len_ - rx_pos_);
+        std::memcpy(buf, rx_wire_.data() + rx_pos_, n);
+        rx_pos_ += n;
+        record_left_ -= n;
+        return static_cast<ssize_t>(n);
+    }
+
+    if (want >= kTransportRxBufSize) {
+        if (closed_.load(std::memory_order_acquire)) return -1;
+        ssize_t n = fd_read_some(fd_, buf, want);
+        if (n <= 0) return -1;
+        record_left_ -= static_cast<size_t>(n);
+        return n;
+    }
+
+    ssize_t got = refill_rx();
+    if (got <= 0) return -1;
+    size_t n = std::min(want, rx_len_ - rx_pos_);
+    std::memcpy(buf, rx_wire_.data() + rx_pos_, n);
+    rx_pos_ += n;
+    record_left_ -= n;
+    return static_cast<ssize_t>(n);
 }
 
-bool ShadowTlsV2Transport::write_all(const uint8_t* data, size_t len) {
-    if (len == 0) return true;
+bool ShadowTlsV2Transport::write_locked(const uint8_t* data, size_t len) {
     if (closed_.load(std::memory_order_acquire)) return false;
 
-    std::lock_guard<std::mutex> lock(write_mutex_);
-    if (closed_.load(std::memory_order_acquire)) return false;
-
-    std::vector<uint8_t> wire;
     size_t offset = 0;
     while (offset < len) {
         auto proof = first_write_proof_;
@@ -1332,18 +1402,16 @@ bool ShadowTlsV2Transport::write_all(const uint8_t* data, size_t len) {
         size_t chunk = std::min<size_t>(kMaxTlsPlain - proof_len, len - offset);
         uint16_t rec_len = static_cast<uint16_t>(proof_len + chunk);
 
-        wire.clear();
-        wire.reserve(5 + rec_len);
-        wire.push_back(kTlsApplicationData);
-        wire.push_back(0x03);
-        wire.push_back(0x03);
-        wire.push_back(static_cast<uint8_t>((rec_len >> 8) & 0xFF));
-        wire.push_back(static_cast<uint8_t>(rec_len & 0xFF));
+        uint8_t hdr[13];
+        hdr[0] = kTlsApplicationData;
+        hdr[1] = 0x03;
+        hdr[2] = 0x03;
+        hdr[3] = static_cast<uint8_t>((rec_len >> 8) & 0xFF);
+        hdr[4] = static_cast<uint8_t>(rec_len & 0xFF);
         if (proof.has_value()) {
-            wire.insert(wire.end(), proof->begin(), proof->end());
+            std::memcpy(hdr + 5, proof->data(), 8);
         }
-        wire.insert(wire.end(), data + offset, data + offset + chunk);
-        if (!fd_write_all(fd_, wire.data(), wire.size())) {
+        if (!fd_writev_all(fd_, hdr, 5 + proof_len, data + offset, chunk)) {
             close();
             return false;
         }
@@ -1370,7 +1438,10 @@ ShadowTlsV3Transport::ShadowTlsV3Transport(int fd, HmacSha1 read_mac, HmacSha1 w
     : fd_(fd),
       read_mac_(std::move(read_mac)),
       ignore_mac_(std::move(ignore_mac)),
-      prebuf_(std::move(initial_read)),
+      rx_wire_(std::move(initial_read)),
+      active_in_rx_buf_(false),
+      active_pos_(0),
+      active_end_(rx_wire_.size()),
       write_mac_(std::move(write_mac)) {}
 
 ShadowTlsV3Transport::~ShadowTlsV3Transport() {
@@ -1383,51 +1454,111 @@ ShadowTlsV3Transport::~ShadowTlsV3Transport() {
 
 ssize_t ShadowTlsV3Transport::read_some(uint8_t* buf, size_t cap) {
     if (cap == 0) return 0;
-    for (;;) {
-        if (prebuf_pos_ < prebuf_.size()) {
-            size_t n = std::min(cap, prebuf_.size() - prebuf_pos_);
-            std::memcpy(buf, prebuf_.data() + prebuf_pos_, n);
-            prebuf_pos_ += n;
-            if (prebuf_pos_ == prebuf_.size()) {
-                prebuf_.clear();
-                prebuf_pos_ = 0;
-            }
-            return static_cast<ssize_t>(n);
+
+    auto refill_rx = [this]() -> ssize_t {
+        if (closed_.load(std::memory_order_acquire)) return 0;
+        if (rx_buf_.size() < kTransportRxBufSize) {
+            rx_buf_.resize(kTransportRxBufSize);
         }
+        ssize_t got = fd_read_some(fd_, rx_buf_.data(), kTransportRxBufSize);
+        if (got > 0) {
+            rx_buf_pos_ = 0;
+            rx_buf_len_ = static_cast<size_t>(got);
+        }
+        return got;
+    };
+
+    while (active_pos_ == active_end_) {
         if (closed_.load(std::memory_order_acquire)) return 0;
 
-        std::vector<uint8_t> wire;
-        auto res = read_tls_record(fd_, wire);
-        if (res == RecordReadResult::CleanEof) return 0;
-        if (res == RecordReadResult::Error) return -1;
+        uint8_t hdr[5];
+        size_t hdr_have = 0;
+        while (hdr_have < 5) {
+            if (rx_buf_pos_ == rx_buf_len_) {
+                ssize_t got = refill_rx();
+                if (got == 0) {
+                    return (hdr_have == 0) ? 0 : -1;
+                }
+                if (got < 0) return -1;
+            }
+            size_t take = std::min<size_t>(5 - hdr_have, rx_buf_len_ - rx_buf_pos_);
+            std::memcpy(hdr + hdr_have, rx_buf_.data() + rx_buf_pos_, take);
+            rx_buf_pos_ += take;
+            hdr_have += take;
+        }
 
-        if (wire[0] == kTlsAlert) return 0;
+        const size_t body_len = (size_t(hdr[3]) << 8) | size_t(hdr[4]);
+        const uint8_t* body = nullptr;
+        bool in_rx_buf = false;
+        size_t body_offset_in_rx = 0;
+
+        if (rx_buf_len_ - rx_buf_pos_ >= body_len) {
+            body_offset_in_rx = rx_buf_pos_;
+            body = rx_buf_.data() + body_offset_in_rx;
+            rx_buf_pos_ += body_len;
+            in_rx_buf = true;
+        } else {
+            if (rx_wire_.size() < body_len) {
+                rx_wire_.resize(body_len);
+            }
+            size_t have = rx_buf_len_ - rx_buf_pos_;
+            if (have > 0) {
+                std::memcpy(rx_wire_.data(), rx_buf_.data() + rx_buf_pos_, have);
+                rx_buf_pos_ = rx_buf_len_;
+            }
+            while (have < body_len) {
+                size_t rem = body_len - have;
+                if (rem >= kTransportRxBufSize) {
+                    if (!fd_read_exact(fd_, rx_wire_.data() + have, rem)) return -1;
+                    have += rem;
+                } else {
+                    ssize_t got = refill_rx();
+                    if (got <= 0) return -1;
+                    size_t take = std::min(rem, rx_buf_len_ - rx_buf_pos_);
+                    std::memcpy(rx_wire_.data() + have, rx_buf_.data() + rx_buf_pos_, take);
+                    rx_buf_pos_ += take;
+                    have += take;
+                }
+            }
+            body = rx_wire_.data();
+            in_rx_buf = false;
+        }
+
+        if (hdr[0] == kTlsAlert) return 0;
 
         if (ignore_mac_.has_value()) {
-            if (verify_v3_record(*ignore_mac_, wire, /*chained=*/false)) {
+            if (verify_v3_record_parts(*ignore_mac_, hdr, body, body_len, /*chained=*/false)) {
                 continue;
             }
             ignore_mac_.reset();
         }
 
-        if (!verify_v3_record(read_mac_, wire, /*chained=*/true)) {
+        if (!verify_v3_record_parts(read_mac_, hdr, body, body_len, /*chained=*/true)) {
             return -1;
         }
-        if (wire.size() > 5 + kShadowV3TagLen) {
-            prebuf_.assign(wire.begin() + 5 + kShadowV3TagLen, wire.end());
-            prebuf_pos_ = 0;
+
+        if (body_len > kShadowV3TagLen) {
+            active_in_rx_buf_ = in_rx_buf;
+            if (in_rx_buf) {
+                active_pos_ = body_offset_in_rx + kShadowV3TagLen;
+                active_end_ = body_offset_in_rx + body_len;
+            } else {
+                active_pos_ = kShadowV3TagLen;
+                active_end_ = body_len;
+            }
         }
     }
+
+    const uint8_t* src = (active_in_rx_buf_ ? rx_buf_.data() : rx_wire_.data()) + active_pos_;
+    size_t n = std::min(cap, active_end_ - active_pos_);
+    std::memcpy(buf, src, n);
+    active_pos_ += n;
+    return static_cast<ssize_t>(n);
 }
 
-bool ShadowTlsV3Transport::write_all(const uint8_t* data, size_t len) {
-    if (len == 0) return true;
+bool ShadowTlsV3Transport::write_locked(const uint8_t* data, size_t len) {
     if (closed_.load(std::memory_order_acquire)) return false;
 
-    std::lock_guard<std::mutex> lock(write_mutex_);
-    if (closed_.load(std::memory_order_acquire)) return false;
-
-    std::vector<uint8_t> wire;
     size_t offset = 0;
     while (offset < len) {
         size_t chunk = std::min<size_t>(kMaxTlsPlain, len - offset);
@@ -1436,16 +1567,18 @@ bool ShadowTlsV3Transport::write_all(const uint8_t* data, size_t len) {
         write_mac_.update(tag.data(), tag.size());
 
         uint16_t rec_len = static_cast<uint16_t>(kShadowV3TagLen + chunk);
-        wire.clear();
-        wire.reserve(5 + rec_len);
-        wire.push_back(kTlsApplicationData);
-        wire.push_back(0x03);
-        wire.push_back(0x03);
-        wire.push_back(static_cast<uint8_t>((rec_len >> 8) & 0xFF));
-        wire.push_back(static_cast<uint8_t>(rec_len & 0xFF));
-        wire.insert(wire.end(), tag.begin(), tag.end());
-        wire.insert(wire.end(), data + offset, data + offset + chunk);
-        if (!fd_write_all(fd_, wire.data(), wire.size())) {
+        uint8_t hdr[5 + kShadowV3TagLen] = {
+            kTlsApplicationData,
+            0x03,
+            0x03,
+            static_cast<uint8_t>((rec_len >> 8) & 0xFF),
+            static_cast<uint8_t>(rec_len & 0xFF),
+            tag[0],
+            tag[1],
+            tag[2],
+            tag[3],
+        };
+        if (!fd_writev_all(fd_, hdr, sizeof hdr, data + offset, chunk)) {
             close();
             return false;
         }
@@ -1881,8 +2014,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         std::atomic<bool> switched{false};
 
         std::thread down([&]() {
+            std::vector<uint8_t> frame;
             for (;;) {
-                std::vector<uint8_t> frame;
                 if (read_tls_record(target_fd, frame) != RecordReadResult::Ok) break;
 
                 std::lock_guard<std::mutex> lock(client_tx_mutex);
@@ -1904,8 +2037,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                                          t[1],
                                          t[2],
                                          t[3]};
-                    if (!fd_write_all(client_fd, header, sizeof header) ||
-                        (body_len > 0 && !fd_write_all(client_fd, frame.data() + 5, body_len))) {
+                    if (!fd_writev_all(client_fd, header, sizeof header, frame.data() + 5,
+                                       body_len)) {
                         break;
                     }
                 } else {
@@ -1916,8 +2049,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
 
         std::optional<HmacSha1> active_read_mac;
         std::vector<uint8_t> first_anytls;
+        std::vector<uint8_t> frame;
         for (;;) {
-            std::vector<uint8_t> frame;
             if (read_tls_record(client_fd, frame) != RecordReadResult::Ok) {
                 break;
             }
