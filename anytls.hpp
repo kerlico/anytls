@@ -99,6 +99,8 @@ private:
                       const std::array<uint8_t, 32>& user_hash);
     void track_connection(int fd);
     void untrack_connection(int fd);
+    bool track_worker();
+    void untrack_worker();
 
     std::string tag_;
     Outbound& outbound_;

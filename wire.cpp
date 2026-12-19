@@ -116,6 +116,8 @@ void set_tcp_defaults(int fd) {
 #endif
     int nodelay = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
+    int keepalive = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof keepalive);
 }
 
 void set_socket_timeouts(int fd, int timeout_ms) {
@@ -129,6 +131,23 @@ void set_socket_timeouts(int fd, int timeout_ms) {
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 
+void set_socket_rcv_timeout(int fd, int timeout_ms) {
+    if (fd < 0) return;
+    struct timeval tv{};
+    if (timeout_ms > 0) {
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = static_cast<decltype(tv.tv_usec)>((timeout_ms % 1000) * 1000);
+    }
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+}
+
+void set_session_idle_timeouts(int fd, int idle_ms) {
+    if (fd < 0) return;
+    int keepalive = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof keepalive);
+    set_socket_timeouts(fd, idle_ms);
+}
+
 ssize_t fd_read_some(int fd, uint8_t* buf, size_t len) {
     if (len == 0) return 0;
     for (;;) {
@@ -138,10 +157,52 @@ ssize_t fd_read_some(int fd, uint8_t* buf, size_t len) {
     }
 }
 
+ssize_t fd_read_some_deadline(int fd, uint8_t* buf, size_t len,
+                              std::chrono::steady_clock::time_point deadline) {
+    if (len == 0) return 0;
+    for (;;) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        int wait_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 60000));
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int prc = ::poll(&pfd, 1, wait_ms);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (prc == 0) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            continue;
+        }
+        return fd_read_some(fd, buf, len);
+    }
+}
+
 bool fd_read_exact(int fd, uint8_t* buf, size_t len) {
     size_t done = 0;
     while (done < len) {
         ssize_t n = fd_read_some(fd, buf + done, len - done);
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool fd_read_exact_deadline(int fd, uint8_t* buf, size_t len,
+                            std::chrono::steady_clock::time_point deadline) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = fd_read_some_deadline(fd, buf + done, len - done, deadline);
         if (n <= 0) return false;
         done += static_cast<size_t>(n);
     }
@@ -509,7 +570,7 @@ std::optional<PaddingScheme> PaddingScheme::parse(const uint8_t* data, size_t le
             if (!entry.is_check) {
                 int64_t largest =
                     (entry.min_val == entry.max_val) ? entry.max_val : (entry.max_val - 1);
-                if (largest < 0 || largest > 0xFFFF) return std::nullopt;
+                if (largest < 0 || largest > kMaxPaddingSize) return std::nullopt;
             }
         }
         scheme.packets[pkt] = std::move(list);
@@ -560,6 +621,23 @@ bool PaddingSchemeCell::update(const uint8_t* data, size_t len) {
 bool TransportIo::read_exact(uint8_t* buf, size_t len) {
     size_t done = 0;
     while (done < len) {
+        ssize_t n = read_some(buf + done, len - done);
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool TransportIo::read_exact_deadline(uint8_t* buf, size_t len,
+                                      std::chrono::steady_clock::time_point deadline) {
+    size_t done = 0;
+    while (done < len) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        int timeout_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, kHandshakeDeadlineMs));
+        set_read_timeout_ms(timeout_ms);
         ssize_t n = read_some(buf + done, len - done);
         if (n <= 0) return false;
         done += static_cast<size_t>(n);
@@ -629,12 +707,20 @@ bool emit_padded_packet(TransportIo& transport, const uint8_t* packet, size_t le
     size_t rest_len = len;
     std::vector<uint8_t> rec;
 
+    auto append_waste_chunk = [&](size_t waste_len) {
+        auto hdr = encode_frame_header(CmdWaste, 0, static_cast<uint16_t>(waste_len));
+        rec.insert(rec.end(), hdr.begin(), hdr.end());
+        if (waste_len > 0) {
+            rec.insert(rec.end(), waste_len, 0);
+        }
+    };
+
     for (int64_t s : sizes) {
         if (s == kPaddingCheckMark) {
             if (rest_len == 0) break;
             continue;
         }
-        if (s < 0 || s > 0xFFFF) return false;
+        if (s < 0 || s > kMaxPaddingSize) return false;
         size_t size = static_cast<size_t>(s);
 
         if (rest_len > size) {
@@ -642,30 +728,38 @@ bool emit_padded_packet(TransportIo& transport, const uint8_t* packet, size_t le
             rest += size;
             rest_len -= size;
         } else if (rest_len > 0) {
-            int64_t pad =
-                static_cast<int64_t>(size) - static_cast<int64_t>(rest_len) -
-                static_cast<int64_t>(kFrameHeaderSize);
-            if (pad > 0) {
-                size_t pad_len = static_cast<size_t>(pad);
-                size_t total = rest_len + kFrameHeaderSize + pad_len;
-                if (rec.size() < total) rec.resize(total);
-                std::memcpy(rec.data(), rest, rest_len);
-                auto hdr = encode_frame_header(CmdWaste, 0, static_cast<uint16_t>(pad_len));
-                std::memcpy(rec.data() + rest_len, hdr.data(), kFrameHeaderSize);
-                std::memset(rec.data() + rest_len + kFrameHeaderSize, 0, pad_len);
-                if (!transport.write_all(rec.data(), total)) return false;
+            if (size > rest_len + kFrameHeaderSize) {
+                size_t rem_wire = size - rest_len;
+                rec.clear();
+                rec.reserve(size);
+                rec.insert(rec.end(), rest, rest + rest_len);
+                while (rem_wire > kFrameHeaderSize) {
+                    size_t pad_len = std::min<size_t>(kMaxFrameData, rem_wire - kFrameHeaderSize);
+                    append_waste_chunk(pad_len);
+                    rem_wire -= (kFrameHeaderSize + pad_len);
+                }
+                if (rem_wire == kFrameHeaderSize) {
+                    append_waste_chunk(0);
+                }
+                if (!transport.write_all(rec.data(), rec.size())) return false;
             } else {
                 if (!transport.write_all(rest, rest_len)) return false;
             }
             rest = nullptr;
             rest_len = 0;
         } else {
-            size_t total = kFrameHeaderSize + size;
-            if (rec.size() < total) rec.resize(total);
-            auto hdr = encode_frame_header(CmdWaste, 0, static_cast<uint16_t>(size));
-            std::memcpy(rec.data(), hdr.data(), kFrameHeaderSize);
-            std::memset(rec.data() + kFrameHeaderSize, 0, size);
-            if (!transport.write_all(rec.data(), total)) return false;
+            rec.clear();
+            if (size == 0) {
+                append_waste_chunk(0);
+            } else {
+                size_t rem_pad = size;
+                while (rem_pad > 0) {
+                    size_t chunk = std::min<size_t>(kMaxFrameData, rem_pad);
+                    append_waste_chunk(chunk);
+                    rem_pad -= chunk;
+                }
+            }
+            if (!transport.write_all(rec.data(), rec.size())) return false;
         }
     }
 
@@ -726,7 +820,11 @@ void PlainTcpTransport::close() {
 }
 
 void PlainTcpTransport::clear_read_timeout() {
-    set_socket_timeouts(fd_, 0);
+    set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
+}
+
+void PlainTcpTransport::set_read_timeout_ms(int timeout_ms) {
+    set_socket_rcv_timeout(fd_, timeout_ms);
 }
 
 // ----------------------------------------------------------- TlsTransport ---
@@ -772,8 +870,11 @@ bool TlsTransport::flush_wbio_locked(std::vector<uint8_t>& out, size_t& out_len)
 
 bool TlsTransport::run_handshake(bool is_server) {
     uint8_t raw[16 * 1024];
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kHandshakeDeadlineMs);
 
     for (;;) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
         int rc = 0;
         int err = 0;
         size_t send_len = 0;
@@ -792,7 +893,7 @@ bool TlsTransport::run_handshake(bool is_server) {
         if (rc == 1) return true;
 
         if (err == SSL_ERROR_WANT_READ) {
-            ssize_t n = fd_read_some(fd_, raw, sizeof raw);
+            ssize_t n = fd_read_some_deadline(fd_, raw, sizeof raw, deadline);
             if (n <= 0) return false;
             std::lock_guard<std::mutex> slock(ssl_mutex_);
             if (::BIO_write(rbio_, raw, static_cast<int>(n)) != static_cast<int>(n)) {
@@ -1014,7 +1115,11 @@ void TlsTransport::close() {
 }
 
 void TlsTransport::clear_read_timeout() {
-    set_socket_timeouts(fd_, 0);
+    set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
+}
+
+void TlsTransport::set_read_timeout_ms(int timeout_ms) {
+    set_socket_rcv_timeout(fd_, timeout_ms);
 }
 
 }  // namespace kerlico::anytls_internal

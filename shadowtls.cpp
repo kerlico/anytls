@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <poll.h>
@@ -40,12 +41,23 @@ constexpr size_t kShadowV3TagLen = 4;
 constexpr size_t kShadowV3SidOffset = 1 + 3 + 2 + 32 + 1;  // 39 inside ClientHello message
 constexpr size_t kShadowV3SidEnd = kShadowV3SidOffset + 32; // 71
 constexpr int kFallbackIdleTimeoutMs = 120000;
+constexpr int kMaxV3HandshakeAppRecords = 8;
+
+constexpr uint8_t kHrrRandom[32] = {
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
+    0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+    0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
+
+bool is_hrr_random(const std::array<uint8_t, 32>& rnd) {
+    return std::memcmp(rnd.data(), kHrrRandom, sizeof kHrrRandom) == 0;
+}
 
 enum class RecordReadResult { Ok, CleanEof, Error };
 
-RecordReadResult read_tls_record(int fd, std::vector<uint8_t>& frame) {
+RecordReadResult read_tls_record_deadline(int fd, std::vector<uint8_t>& frame,
+                                          std::chrono::steady_clock::time_point deadline) {
     frame.resize(5);
-    ssize_t first = fd_read_some(fd, frame.data(), 5);
+    ssize_t first = fd_read_some_deadline(fd, frame.data(), 5, deadline);
     if (first == 0) {
         frame.clear();
         return RecordReadResult::CleanEof;
@@ -55,13 +67,13 @@ RecordReadResult read_tls_record(int fd, std::vector<uint8_t>& frame) {
         return RecordReadResult::Error;
     }
     size_t got = static_cast<size_t>(first);
-    if (got < 5 && !fd_read_exact(fd, frame.data() + got, 5 - got)) {
+    if (got < 5 && !fd_read_exact_deadline(fd, frame.data() + got, 5 - got, deadline)) {
         frame.clear();
         return RecordReadResult::Error;
     }
     size_t body_len = (size_t(frame[3]) << 8) | size_t(frame[4]);
     frame.resize(5 + body_len);
-    if (body_len > 0 && !fd_read_exact(fd, frame.data() + 5, body_len)) {
+    if (body_len > 0 && !fd_read_exact_deadline(fd, frame.data() + 5, body_len, deadline)) {
         frame.clear();
         return RecordReadResult::Error;
     }
@@ -412,18 +424,25 @@ bool verify_tls13_cert_verify_sig(EVP_PKEY* pkey, uint16_t sig_scheme, const uin
     return ok == 1;
 }
 
-std::vector<uint8_t> build_shadow_tls13_client_hello(const std::string& sni,
-                                                     const std::vector<std::string>& alpn,
-                                                     const uint8_t x25519_pub[32],
-                                                     const uint8_t p256_pub[65],
-                                                     bool is_v3,
-                                                     const std::string& shadow_password) {
+std::vector<uint8_t> build_shadow_tls13_client_hello(
+    const std::string& sni, const std::vector<std::string>& alpn, const uint8_t x25519_pub[32],
+    const uint8_t p256_pub[65], bool is_v3, const std::string& shadow_password,
+    const uint8_t* forced_client_random = nullptr, const uint8_t* forced_session_id = nullptr,
+    uint16_t only_key_share_group = 0, const std::vector<uint8_t>* hrr_cookie = nullptr) {
     uint8_t client_random[32];
     uint8_t session_id[32];
-    RAND_bytes(client_random, sizeof client_random);
-    RAND_bytes(session_id, sizeof session_id);
-    if (is_v3) {
-        std::memset(session_id + 28, 0, 4);
+    if (forced_client_random) {
+        std::memcpy(client_random, forced_client_random, sizeof client_random);
+    } else {
+        RAND_bytes(client_random, sizeof client_random);
+    }
+    if (forced_session_id) {
+        std::memcpy(session_id, forced_session_id, sizeof session_id);
+    } else {
+        RAND_bytes(session_id, sizeof session_id);
+        if (is_v3) {
+            std::memset(session_id + 28, 0, 4);
+        }
     }
 
     std::vector<uint8_t> exts;
@@ -495,15 +514,24 @@ std::vector<uint8_t> build_shadow_tls13_client_hello(const std::string& sni,
         add_ext(0x002b, body);
     }
 
-    // 0x0033 key_share: x25519 (32B) + secp256r1 (65B)
+    // 0x002c cookie (echoed verbatim when requested by HelloRetryRequest)
+    if (hrr_cookie && !hrr_cookie->empty()) {
+        add_ext(0x002c, *hrr_cookie);
+    }
+
+    // 0x0033 key_share: x25519 (32B) and/or secp256r1 (65B)
     {
         std::vector<uint8_t> shares;
-        push_u16(shares, 0x001d);
-        push_u16(shares, 32);
-        shares.insert(shares.end(), x25519_pub, x25519_pub + 32);
-        push_u16(shares, 0x0017);
-        push_u16(shares, 65);
-        shares.insert(shares.end(), p256_pub, p256_pub + 65);
+        if (only_key_share_group == 0 || only_key_share_group == 0x001d) {
+            push_u16(shares, 0x001d);
+            push_u16(shares, 32);
+            shares.insert(shares.end(), x25519_pub, x25519_pub + 32);
+        }
+        if (only_key_share_group == 0 || only_key_share_group == 0x0017) {
+            push_u16(shares, 0x0017);
+            push_u16(shares, 65);
+            shares.insert(shares.end(), p256_pub, p256_pub + 65);
+        }
 
         std::vector<uint8_t> body;
         push_u16(body, static_cast<uint16_t>(shares.size()));
@@ -535,7 +563,7 @@ std::vector<uint8_t> build_shadow_tls13_client_hello(const std::string& sni,
     hello.push_back(static_cast<uint8_t>(ch_body.size() & 0xFF));
     hello.insert(hello.end(), ch_body.begin(), ch_body.end());
 
-    if (is_v3) {
+    if (is_v3 && !forced_session_id) {
         HmacSha1 mac(shadow_password);
         mac.update(hello.data(), hello.size());
         auto t = mac.tag4();
@@ -551,6 +579,8 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
         ::close(fd);
         return nullptr;
     }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kHandshakeDeadlineMs);
 
     std::string sni = strip_ipv6_brackets(
         !cfg.shadowtls_sni.empty()
@@ -592,7 +622,7 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
     HmacSha1 v2_digest(cfg.shadowtls_password);
 
     std::vector<uint8_t> sh_record;
-    if (read_tls_record(fd, sh_record) != RecordReadResult::Ok) {
+    if (read_tls_record_deadline(fd, sh_record, deadline) != RecordReadResult::Ok) {
         ::close(fd);
         return nullptr;
     }
@@ -605,9 +635,9 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
         ::close(fd);
         return nullptr;
     }
-    const auto server_random = *server_random_opt;
+    auto server_random = *server_random_opt;
 
-    // Parse ServerHello body (sh_record[5..]): type(1)+len(3)+ver(2)+rnd(32)+sid_len(1)+sid+suite(2)+comp(1)+exts
+    // Parse ServerHello body (allowing multiple handshake messages coalesced in the first record).
     const uint8_t* sh = sh_record.data() + 5;
     size_t sh_len = sh_record.size() - 5;
     if (sh_len < 39) {
@@ -615,23 +645,151 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
         return nullptr;
     }
     uint32_t sh_msg_len = (uint32_t(sh[1]) << 16) | (uint32_t(sh[2]) << 8) | uint32_t(sh[3]);
-    if (4 + sh_msg_len != sh_len) {
+    if (4 + sh_msg_len > sh_len) {
         ::close(fd);
         return nullptr;
     }
-    static constexpr uint8_t kHrrRandom[32] = {
-        0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
-        0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
-        0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
-    if (std::memcmp(server_random.data(), kHrrRandom, 32) == 0) {
-        ::close(fd);
-        return nullptr;
+    size_t sh_end = 4 + sh_msg_len;
+
+    // Handle TLS 1.3 HelloRetryRequest (RFC 8446 §4.1.4 & §4.4.1).
+    if (is_hrr_random(server_random)) {
+        size_t hpos = 4 + 2 + 32;
+        uint8_t h_sid_len = sh[hpos];
+        hpos += 1 + h_sid_len;
+        if (hpos + 2 + 1 + 2 > sh_end) {
+            ::close(fd);
+            return nullptr;
+        }
+        uint16_t hrr_suite = static_cast<uint16_t>((uint16_t(sh[hpos]) << 8) | sh[hpos + 1]);
+        hpos += 2;
+        if (sh[hpos] != 0) {
+            ::close(fd);
+            return nullptr;
+        }
+        hpos += 1;
+        uint16_t hrr_ext_total = static_cast<uint16_t>((uint16_t(sh[hpos]) << 8) | sh[hpos + 1]);
+        hpos += 2;
+        if (hpos + hrr_ext_total != sh_end) {
+            ::close(fd);
+            return nullptr;
+        }
+
+        uint16_t selected_group = 0;
+        std::vector<uint8_t> hrr_cookie;
+        while (hpos + 4 <= sh_end) {
+            uint16_t etype = static_cast<uint16_t>((uint16_t(sh[hpos]) << 8) | sh[hpos + 1]);
+            uint16_t elen = static_cast<uint16_t>((uint16_t(sh[hpos + 2]) << 8) | sh[hpos + 3]);
+            hpos += 4;
+            if (hpos + elen > sh_end) {
+                ::close(fd);
+                return nullptr;
+            }
+            if (etype == 0x0033 && elen == 2) {
+                selected_group = static_cast<uint16_t>((uint16_t(sh[hpos]) << 8) | sh[hpos + 1]);
+            } else if (etype == 0x002c && elen > 0) {
+                hrr_cookie.assign(sh + hpos, sh + hpos + elen);
+            }
+            hpos += elen;
+        }
+
+        if (selected_group != 0 && selected_group != 0x001d && selected_group != 0x0017) {
+            ::close(fd);
+            return nullptr;
+        }
+
+        const EVP_MD* hrr_md = nullptr;
+        if (hrr_suite == 0x1301 || hrr_suite == 0x1303) {
+            hrr_md = EVP_sha256();
+        } else if (hrr_suite == 0x1302) {
+            hrr_md = EVP_sha384();
+        } else {
+            ::close(fd);
+            return nullptr;
+        }
+
+        // Replace transcript with synthetic message_hash(ClientHello1) || HRR.
+        std::vector<uint8_t> ch1_hash;
+        if (!digest_bytes(hrr_md, client_hello.data(), client_hello.size(), ch1_hash)) {
+            ::close(fd);
+            return nullptr;
+        }
+        transcript.clear();
+        transcript.reserve(4 + ch1_hash.size() + sh_end);
+        transcript.push_back(0xfe);  // message_hash
+        transcript.push_back(0x00);
+        transcript.push_back(0x00);
+        transcript.push_back(static_cast<uint8_t>(ch1_hash.size()));
+        transcript.insert(transcript.end(), ch1_hash.begin(), ch1_hash.end());
+        transcript.insert(transcript.end(), sh, sh + sh_end);
+
+        // Build and send ClientHello2 echoing ClientHello1's random and session_id.
+        std::vector<uint8_t> ch2 = build_shadow_tls13_client_hello(
+            sni, cfg.alpn, x25519_pub, p256_pub, /*is_v3=*/false, cfg.shadowtls_password,
+            client_hello.data() + 6, client_hello.data() + kShadowV3SidOffset, selected_group,
+            hrr_cookie.empty() ? nullptr : &hrr_cookie);
+
+        std::vector<uint8_t> ch2_rec;
+        ch2_rec.reserve(5 + ch2.size());
+        ch2_rec.push_back(kTlsHandshake);
+        ch2_rec.push_back(0x03);
+        ch2_rec.push_back(0x03);
+        ch2_rec.push_back(static_cast<uint8_t>((ch2.size() >> 8) & 0xFF));
+        ch2_rec.push_back(static_cast<uint8_t>(ch2.size() & 0xFF));
+        ch2_rec.insert(ch2_rec.end(), ch2.begin(), ch2.end());
+        if (!fd_write_all(fd, ch2_rec.data(), ch2_rec.size())) {
+            ::close(fd);
+            return nullptr;
+        }
+        transcript.insert(transcript.end(), ch2.begin(), ch2.end());
+
+        // Read ServerHello2 (skipping any optional middlebox ChangeCipherSpec).
+        bool got_sh2 = false;
+        for (int tries = 0; tries < 4; ++tries) {
+            if (read_tls_record_deadline(fd, sh_record, deadline) != RecordReadResult::Ok) {
+                ::close(fd);
+                return nullptr;
+            }
+            if (!is_v3) {
+                v2_digest.update(sh_record.data(), sh_record.size());
+            }
+            if (sh_record[0] == kTlsChangeCipherSpec) continue;
+            if (sh_record[0] == kTlsHandshake) {
+                got_sh2 = true;
+                break;
+            }
+            ::close(fd);
+            return nullptr;
+        }
+        if (!got_sh2) {
+            ::close(fd);
+            return nullptr;
+        }
+
+        server_random_opt = extract_server_random(sh_record);
+        if (!server_random_opt.has_value() || !is_tls13_server_hello(sh_record) ||
+            is_hrr_random(*server_random_opt)) {
+            ::close(fd);
+            return nullptr;
+        }
+        server_random = *server_random_opt;
+        sh = sh_record.data() + 5;
+        sh_len = sh_record.size() - 5;
+        if (sh_len < 39) {
+            ::close(fd);
+            return nullptr;
+        }
+        sh_msg_len = (uint32_t(sh[1]) << 16) | (uint32_t(sh[2]) << 8) | uint32_t(sh[3]);
+        if (4 + sh_msg_len > sh_len) {
+            ::close(fd);
+            return nullptr;
+        }
+        sh_end = 4 + sh_msg_len;
     }
 
     size_t pos = 4 + 2 + 32;
     uint8_t sid_echo_len = sh[pos];
     pos += 1 + sid_echo_len;
-    if (pos + 2 + 1 + 2 > sh_len) {
+    if (pos + 2 + 1 + 2 > sh_end) {
         ::close(fd);
         return nullptr;
     }
@@ -644,18 +802,18 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
     pos += 1;
     uint16_t ext_total = static_cast<uint16_t>((uint16_t(sh[pos]) << 8) | sh[pos + 1]);
     pos += 2;
-    if (pos + ext_total != sh_len) {
+    if (pos + ext_total != sh_end) {
         ::close(fd);
         return nullptr;
     }
 
     uint16_t key_group = 0;
     std::vector<uint8_t> peer_share;
-    while (pos + 4 <= sh_len) {
+    while (pos + 4 <= sh_end) {
         uint16_t etype = static_cast<uint16_t>((uint16_t(sh[pos]) << 8) | sh[pos + 1]);
         uint16_t elen = static_cast<uint16_t>((uint16_t(sh[pos + 2]) << 8) | sh[pos + 3]);
         pos += 4;
-        if (pos + elen > sh_len) {
+        if (pos + elen > sh_end) {
             ::close(fd);
             return nullptr;
         }
@@ -711,7 +869,7 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
             return nullptr;
     }
 
-    transcript.insert(transcript.end(), sh, sh + sh_len);
+    transcript.insert(transcript.end(), sh, sh + sh_end);
 
     // Derive TLS 1.3 Handshake Traffic Secrets (RFC 8446 §7.1).
     const size_t hash_len = EVP_MD_size(md);
@@ -780,7 +938,7 @@ std::shared_ptr<TransportIo> connect_shadowtls_v2_or_v3(int fd,
     std::vector<uint8_t> plain;
 
     while (!server_finished_seen) {
-        if (read_tls_record(fd, frame) != RecordReadResult::Ok) {
+        if (read_tls_record_deadline(fd, frame, deadline) != RecordReadResult::Ok) {
             ::close(fd);
             return nullptr;
         }
@@ -1081,7 +1239,10 @@ std::shared_ptr<TransportIo> connect_shadowtls_v1(int fd, const AnyTlsLandingCon
     SSL_set_bio(ssl, rbio, wbio);
 
     bool ok = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kHandshakeDeadlineMs);
     for (;;) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
         int rc = SSL_connect(ssl);
         int err = (rc == 1) ? SSL_ERROR_NONE : SSL_get_error(ssl, rc);
 
@@ -1099,7 +1260,7 @@ std::shared_ptr<TransportIo> connect_shadowtls_v1(int fd, const AnyTlsLandingCon
         }
         if (err == SSL_ERROR_WANT_READ) {
             std::vector<uint8_t> rec;
-            if (read_tls_record(fd, rec) != RecordReadResult::Ok) break;
+            if (read_tls_record_deadline(fd, rec, deadline) != RecordReadResult::Ok) break;
             if (::BIO_write(rbio, rec.data(), static_cast<int>(rec.size())) !=
                 static_cast<int>(rec.size())) {
                 break;
@@ -1427,7 +1588,11 @@ void ShadowTlsV2Transport::close() {
 }
 
 void ShadowTlsV2Transport::clear_read_timeout() {
-    set_socket_timeouts(fd_, 0);
+    set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
+}
+
+void ShadowTlsV2Transport::set_read_timeout_ms(int timeout_ms) {
+    set_socket_rcv_timeout(fd_, timeout_ms);
 }
 
 // -------------------------------------------------- ShadowTlsV3Transport ---
@@ -1561,7 +1726,7 @@ bool ShadowTlsV3Transport::write_locked(const uint8_t* data, size_t len) {
 
     size_t offset = 0;
     while (offset < len) {
-        size_t chunk = std::min<size_t>(kMaxTlsPlain, len - offset);
+        size_t chunk = std::min<size_t>(kMaxTlsPlain - kShadowV3TagLen, len - offset);
         write_mac_.update(data + offset, chunk);
         auto tag = write_mac_.tag4();
         write_mac_.update(tag.data(), tag.size());
@@ -1594,7 +1759,11 @@ void ShadowTlsV3Transport::close() {
 }
 
 void ShadowTlsV3Transport::clear_read_timeout() {
-    set_socket_timeouts(fd_, 0);
+    set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
+}
+
+void ShadowTlsV3Transport::set_read_timeout_ms(int timeout_ms) {
+    set_socket_rcv_timeout(fd_, timeout_ms);
 }
 
 // -------------------------------------------------- Server Accept & Fallback -
@@ -1607,6 +1776,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
     if (client_fd < 0) return nullptr;
     set_tcp_defaults(client_fd);
     set_socket_timeouts(client_fd, kHandshakeTimeoutMs);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kHandshakeDeadlineMs);
 
     auto close_both = [](int /*cfd*/, int tfd) {
         if (tfd >= 0) ::close(tfd);
@@ -1614,7 +1785,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
 
     // Read initial 5 bytes to determine whether the incoming stream is a TLS ClientHello.
     uint8_t hdr[5]{};
-    ssize_t first_got = fd_read_some(client_fd, hdr, sizeof hdr);
+    ssize_t first_got = fd_read_some_deadline(client_fd, hdr, sizeof hdr, deadline);
     if (first_got <= 0) {
         return nullptr;
     }
@@ -1627,7 +1798,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
     std::vector<uint8_t> initial(hdr, hdr + first_got);
     while (initial.size() < 5) {
         uint8_t rem[5]{};
-        ssize_t n = fd_read_some(client_fd, rem, 5 - initial.size());
+        ssize_t n = fd_read_some_deadline(client_fd, rem, 5 - initial.size(), deadline);
         if (n <= 0) {
             run_fallback_relay(client_fd, target_fd, initial.data(), initial.size());
             close_both(client_fd, target_fd);
@@ -1646,7 +1817,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
     initial.resize(5 + ch_body_len);
     size_t have = 5;
     while (have < initial.size()) {
-        ssize_t n = fd_read_some(client_fd, initial.data() + have, initial.size() - have);
+        ssize_t n =
+            fd_read_some_deadline(client_fd, initial.data() + have, initial.size() - have, deadline);
         if (n <= 0) {
             run_fallback_relay(client_fd, target_fd, initial.data(), have);
             close_both(client_fd, target_fd);
@@ -1669,7 +1841,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
             return nullptr;
         }
         std::vector<uint8_t> server_first;
-        if (read_tls_record(target_fd, server_first) != RecordReadResult::Ok ||
+        if (read_tls_record_deadline(target_fd, server_first, deadline) != RecordReadResult::Ok ||
             !fd_write_all(client_fd, server_first.data(), server_first.size())) {
             close_both(client_fd, target_fd);
             return nullptr;
@@ -1689,7 +1861,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
             bool ccs = false;
             for (;;) {
                 std::vector<uint8_t> frame;
-                if (read_tls_record(target_fd, frame) != RecordReadResult::Ok) {
+                if (read_tls_record_deadline(target_fd, frame, deadline) != RecordReadResult::Ok) {
                     down_fallback.store(true, std::memory_order_release);
                     return;
                 }
@@ -1715,7 +1887,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         bool up_ok = true;
         for (;;) {
             std::vector<uint8_t> frame;
-            if (read_tls_record(client_fd, frame) != RecordReadResult::Ok) {
+            if (read_tls_record_deadline(client_fd, frame, deadline) != RecordReadResult::Ok) {
                 up_ok = false;
                 break;
             }
@@ -1748,6 +1920,14 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         std::vector<uint8_t> auth_prefix;
         auth_prefix.reserve(32);
         while (auth_prefix.size() < 32) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                close_both(client_fd, target_fd);
+                return nullptr;
+            }
+            auto rem_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            int wait_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, kHandshakeDeadlineMs));
             pollfd pfds[2]{};
             pfds[0].fd = client_fd;
             pfds[0].events = POLLIN;
@@ -1755,7 +1935,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
             pfds[1].events = POLLIN;
             int prc = 0;
             do {
-                prc = ::poll(pfds, 2, kHandshakeTimeoutMs);
+                prc = ::poll(pfds, 2, wait_ms);
             } while (prc < 0 && errno == EINTR);
             if (prc <= 0) {
                 close_both(client_fd, target_fd);
@@ -1768,7 +1948,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
             }
             if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
                 uint8_t chunk[32]{};
-                ssize_t n = fd_read_some(client_fd, chunk, 32 - auth_prefix.size());
+                ssize_t n = fd_read_some_deadline(client_fd, chunk, 32 - auth_prefix.size(),
+                                                  deadline);
                 if (n <= 0) {
                     run_fallback_relay(client_fd, target_fd, auth_prefix.data(),
                                        auth_prefix.size());
@@ -1866,6 +2047,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         std::thread down([&]() {
             uint8_t buf[16 * 1024];
             while (!stop_down.load(std::memory_order_acquire)) {
+                if (std::chrono::steady_clock::now() >= deadline) break;
                 pollfd pfd{};
                 pfd.fd = target_fd;
                 pfd.events = POLLIN;
@@ -1894,7 +2076,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
 
         for (;;) {
             uint8_t rhdr[5]{};
-            ssize_t hgot = fd_read_some(client_fd, rhdr, sizeof rhdr);
+            ssize_t hgot = fd_read_some_deadline(client_fd, rhdr, sizeof rhdr, deadline);
             if (hgot == 0) {
                 client_half_closed = true;
                 break;
@@ -1906,7 +2088,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
             bool header_ok = true;
             while (frame.size() < 5) {
                 uint8_t tmp[5]{};
-                ssize_t n = fd_read_some(client_fd, tmp, 5 - frame.size());
+                ssize_t n =
+                    fd_read_some_deadline(client_fd, tmp, 5 - frame.size(), deadline);
                 if (n <= 0) {
                     header_ok = false;
                     break;
@@ -1919,7 +2102,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
             }
             size_t body_len = (size_t(frame[3]) << 8) | size_t(frame[4]);
             frame.resize(5 + body_len);
-            if (body_len > 0 && !fd_read_exact(client_fd, frame.data() + 5, body_len)) {
+            if (body_len > 0 &&
+                !fd_read_exact_deadline(client_fd, frame.data() + 5, body_len, deadline)) {
                 break;
             }
 
@@ -1993,7 +2177,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         }
 
         std::vector<uint8_t> server_hello;
-        if (read_tls_record(target_fd, server_hello) != RecordReadResult::Ok ||
+        if (read_tls_record_deadline(target_fd, server_hello, deadline) != RecordReadResult::Ok ||
             !fd_write_all(client_fd, server_hello.data(), server_hello.size())) {
             close_both(client_fd, target_fd);
             return nullptr;
@@ -2001,6 +2185,108 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
 
         auto server_random = extract_server_random(server_hello);
         if (!server_random.has_value()) {
+            run_fallback_relay(client_fd, target_fd);
+            close_both(client_fd, target_fd);
+            return nullptr;
+        }
+
+        // Handle TLS 1.3 HelloRetryRequest (HRR): relay optional CCS and ClientHello2,
+        // then extract the real server_random from ServerHello2.
+        if (is_hrr_random(*server_random)) {
+            bool got_ch2 = false;
+            int hrr_relay_records = 0;
+            while (!got_ch2 && hrr_relay_records < 6) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    close_both(client_fd, target_fd);
+                    return nullptr;
+                }
+                auto rem_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                int wait_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, kHandshakeDeadlineMs));
+                pollfd pfds[2]{};
+                pfds[0].fd = client_fd;
+                pfds[0].events = POLLIN;
+                pfds[1].fd = target_fd;
+                pfds[1].events = POLLIN;
+                int prc = 0;
+                do {
+                    prc = ::poll(pfds, 2, wait_ms);
+                } while (prc < 0 && errno == EINTR);
+                if (prc <= 0) {
+                    close_both(client_fd, target_fd);
+                    return nullptr;
+                }
+                if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+                    std::vector<uint8_t> srv_rec;
+                    if (read_tls_record_deadline(target_fd, srv_rec, deadline) !=
+                            RecordReadResult::Ok ||
+                        !fd_write_all(client_fd, srv_rec.data(), srv_rec.size())) {
+                        close_both(client_fd, target_fd);
+                        return nullptr;
+                    }
+                    ++hrr_relay_records;
+                    if (srv_rec[0] != kTlsChangeCipherSpec) {
+                        run_fallback_relay(client_fd, target_fd);
+                        close_both(client_fd, target_fd);
+                        return nullptr;
+                    }
+                }
+                if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                    std::vector<uint8_t> cli_rec;
+                    if (read_tls_record_deadline(client_fd, cli_rec, deadline) !=
+                            RecordReadResult::Ok ||
+                        !fd_write_all(target_fd, cli_rec.data(), cli_rec.size())) {
+                        close_both(client_fd, target_fd);
+                        return nullptr;
+                    }
+                    ++hrr_relay_records;
+                    if (cli_rec[0] == kTlsHandshake) {
+                        got_ch2 = true;
+                    } else if (cli_rec[0] != kTlsChangeCipherSpec) {
+                        run_fallback_relay(client_fd, target_fd);
+                        close_both(client_fd, target_fd);
+                        return nullptr;
+                    }
+                }
+            }
+            if (!got_ch2) {
+                close_both(client_fd, target_fd);
+                return nullptr;
+            }
+
+            bool got_sh2 = false;
+            for (int tries = 0; tries < 4; ++tries) {
+                if (read_tls_record_deadline(target_fd, server_hello, deadline) !=
+                        RecordReadResult::Ok ||
+                    !fd_write_all(client_fd, server_hello.data(), server_hello.size())) {
+                    close_both(client_fd, target_fd);
+                    return nullptr;
+                }
+                if (server_hello[0] == kTlsChangeCipherSpec) continue;
+                if (server_hello[0] == kTlsHandshake) {
+                    got_sh2 = true;
+                    break;
+                }
+                run_fallback_relay(client_fd, target_fd);
+                close_both(client_fd, target_fd);
+                return nullptr;
+            }
+            if (!got_sh2) {
+                close_both(client_fd, target_fd);
+                return nullptr;
+            }
+            server_random = extract_server_random(server_hello);
+            if (!server_random.has_value() || is_hrr_random(*server_random)) {
+                run_fallback_relay(client_fd, target_fd);
+                close_both(client_fd, target_fd);
+                return nullptr;
+            }
+        }
+
+        // If the decoy server downgraded to TLS 1.2 (not TLS 1.3), do NOT XOR-modify
+        // ApplicationData records; transparently fall back like ihciah/shadow-tls v3.
+        if (!is_tls13_server_hello(server_hello)) {
             run_fallback_relay(client_fd, target_fd);
             close_both(client_fd, target_fd);
             return nullptr;
@@ -2016,7 +2302,9 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         std::thread down([&]() {
             std::vector<uint8_t> frame;
             for (;;) {
-                if (read_tls_record(target_fd, frame) != RecordReadResult::Ok) break;
+                if (read_tls_record_deadline(target_fd, frame, deadline) != RecordReadResult::Ok) {
+                    break;
+                }
 
                 std::lock_guard<std::mutex> lock(client_tx_mutex);
                 if (switched.load(std::memory_order_acquire)) break;
@@ -2050,8 +2338,9 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         std::optional<HmacSha1> active_read_mac;
         std::vector<uint8_t> first_anytls;
         std::vector<uint8_t> frame;
+        int unauth_app_records = 0;
         for (;;) {
-            if (read_tls_record(client_fd, frame) != RecordReadResult::Ok) {
+            if (read_tls_record_deadline(client_fd, frame, deadline) != RecordReadResult::Ok) {
                 break;
             }
             HmacSha1 candidate(initial_c_mac);
@@ -2064,6 +2353,12 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                 active_read_mac.emplace(std::move(candidate));
                 first_anytls.assign(frame.begin() + 5 + kShadowV3TagLen, frame.end());
                 break;
+            }
+            if (frame[0] == kTlsApplicationData) {
+                ++unauth_app_records;
+                if (unauth_app_records > kMaxV3HandshakeAppRecords) {
+                    break;
+                }
             }
             if (!fd_write_all(target_fd, frame.data(), frame.size())) {
                 break;

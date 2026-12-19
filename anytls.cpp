@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -22,8 +23,11 @@ namespace {
 
 using namespace anytls_internal;
 
-constexpr size_t kStreamRxLimit = 1 << 20;     // 1 MiB per TCP stream
+constexpr size_t kStreamRxLimit = 4 << 20;     // 4 MiB per TCP stream
 constexpr size_t kUdpLegRxLimit = 256 << 10;   // 256 KiB per UDP destination leg
+constexpr size_t kMaxStreamsPerSession = 64;
+constexpr size_t kMaxIdlePooledSessions = 8;
+constexpr auto kClientPoolIdleTimeout = std::chrono::seconds(60);
 
 std::string to_lower_ascii(std::string s) {
     for (char& c : s) {
@@ -130,8 +134,11 @@ private:
 
 class AnyTlsTcpStream final : public InboundStream {
 public:
-    AnyTlsTcpStream(uint32_t stream_id, std::shared_ptr<TransportIo> transport)
-        : stream_id_(stream_id), transport_(std::move(transport)) {}
+    AnyTlsTcpStream(uint32_t stream_id, std::shared_ptr<TransportIo> transport,
+                    bool expect_synack = false)
+        : stream_id_(stream_id),
+          transport_(std::move(transport)),
+          expect_synack_(expect_synack) {}
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
@@ -147,9 +154,31 @@ public:
         if (ring_.empty() && remote_eof_) {
             ring_.clear_and_release();
         }
-        lock.unlock();
-        space_cv_.notify_all();
         return copied;
+    }
+
+    int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
+        if (capacity == 0) return 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto ready = [&] {
+            return !ring_.empty() || remote_eof_ || local_closed_ || down_closed_;
+        };
+        if (!ready()) {
+            if (timeout_ms <= 0) return -1;
+            if (!data_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), ready)) {
+                return -1;
+            }
+        }
+        if (local_closed_ || ring_.empty()) {
+            if (ring_.empty()) ring_.clear_and_release();
+            return 0;
+        }
+
+        size_t copied = ring_.pop(buffer, capacity);
+        if (ring_.empty() && remote_eof_) {
+            ring_.clear_and_release();
+        }
+        return static_cast<int64_t>(copied);
     }
 
     size_t write(const uint8_t* data, size_t length) override {
@@ -173,19 +202,37 @@ public:
         data_cv_.notify_all();
     }
 
-    void push(const uint8_t* data, size_t len) {
-        if (len == 0) return;
-        size_t offset = 0;
-        while (offset < len) {
-            std::unique_lock<std::mutex> lock(mutex_);
-            space_cv_.wait(lock, [&] {
-                return local_closed_ || remote_eof_ || ring_.free_space() > 0;
-            });
-            if (local_closed_ || remote_eof_) return;
-            offset += ring_.push_up_to(data + offset, len - offset);
-            lock.unlock();
-            data_cv_.notify_all();
+    void report_connect(bool ok) override {
+        if (!expect_synack_) return;
+        if (synack_sent_.exchange(true, std::memory_order_acq_rel)) return;
+        if (ok) {
+            transport_->send_frame(CmdSynAck, stream_id_, nullptr, 0);
+        } else {
+            static constexpr char kErrMsg[] = "dial failed";
+            transport_->send_frame(CmdSynAck, stream_id_,
+                                   reinterpret_cast<const uint8_t*>(kErrMsg),
+                                   sizeof(kErrMsg) - 1);
+            if (close_locally()) {
+                transport_->send_frame(CmdFin, stream_id_, nullptr, 0);
+            }
         }
+    }
+
+    // Non-blocking push so the single Mux session reader thread never stalls
+    // behind a slow substream. Returns false if the substream exceeds its
+    // hard cap, allowing the session loop to reset only this offending stream.
+    bool try_push(const uint8_t* data, size_t len) {
+        if (len == 0) return true;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (local_closed_ || remote_eof_) return true;
+            if (len > ring_.free_space()) {
+                return false;
+            }
+            ring_.push_up_to(data, len);
+        }
+        data_cv_.notify_all();
+        return true;
     }
 
     // Peer sent CmdFin or session ended: remaining queued bytes can still be drained,
@@ -196,31 +243,31 @@ public:
             remote_eof_ = true;
         }
         data_cv_.notify_all();
-        space_cv_.notify_all();
     }
 
-    // Local outbound flow finished: returns true if we should emit CmdFin to peer.
+    // Local outbound flow finished or substream overflowed: returns true if we
+    // should emit CmdFin to peer.
     bool close_locally() {
         bool should_send_fin = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!local_closed_) {
                 local_closed_ = true;
-                should_send_fin = !remote_eof_;
+                should_send_fin = true;
             }
             ring_.clear_and_release();
         }
         data_cv_.notify_all();
-        space_cv_.notify_all();
         return should_send_fin;
     }
 
 private:
     uint32_t stream_id_;
     std::shared_ptr<TransportIo> transport_;
+    bool expect_synack_{false};
+    std::atomic<bool> synack_sent_{false};
     std::mutex mutex_;
     std::condition_variable data_cv_;
-    std::condition_variable space_cv_;
     BoundedByteRing ring_{kStreamRxLimit};
     bool remote_eof_{false};
     bool local_closed_{false};
@@ -373,44 +420,220 @@ struct ServerStreamEntry {
     }
 };
 
-// ------------------------- Landing Client Session ---------------------------
+// ------------------------- Landing Client Session & Pool --------------------
 
-struct ClientSessionState {
-    std::shared_ptr<TransportIo> transport;
-    std::shared_ptr<PaddingSchemeCell> scheme_cell;
+int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+struct ClientStreamState {
+    uint32_t stream_id{0};
     bool is_udp{false};
-
-    std::mutex tx_mutex;
-    uint32_t pkt_counter{1};  // pkt=0 was auth, pkt=1 was settings+SYN+target
-    bool send_padding{true};
-    std::vector<uint8_t> udp_tx_buf;
 
     std::mutex rx_mutex;
     std::condition_variable rx_cv;
-    std::condition_variable space_cv;
     BoundedByteRing rx_ring{kStreamRxLimit};
 
     bool synack_seen{false};
-    bool server_settings_seen{false};
-    uint8_t peer_version{0};
     bool remote_fin{false};
     bool session_eof{false};
     bool stream_error{false};
     bool local_closed{false};
+    bool fin_sent{false};
 };
 
-void run_client_reader_loop(const std::shared_ptr<ClientSessionState>& state) {
+struct PooledClientSession {
+    std::shared_ptr<TransportIo> transport;
+    std::shared_ptr<PaddingSchemeCell> scheme_cell;
+
+    std::mutex tx_mutex;
+    uint32_t pkt_counter{0};
+    bool send_padding{true};
+    uint32_t next_stream_id{1};
+    std::vector<uint8_t> udp_tx_buf;
+
+    std::mutex streams_mutex;
+    std::unordered_map<uint32_t, std::shared_ptr<ClientStreamState>> streams;
+
+    std::atomic<uint8_t> peer_version{0};
+    std::atomic<bool> server_settings_seen{false};
+    std::atomic<bool> dead{false};
+    std::atomic<size_t> active_streams{0};
+    std::atomic<int64_t> last_used_ms{0};
+
+    bool send_raw_packet_locked(const uint8_t* data, size_t len) {
+        if (send_padding) {
+            auto scheme = scheme_cell->load();
+            uint32_t next_pkt = pkt_counter + 1;
+            pkt_counter = next_pkt;
+            if (next_pkt < scheme->stop) {
+                auto sizes = scheme->record_sizes(next_pkt);
+                return emit_padded_packet(*transport, data, len, sizes);
+            }
+            send_padding = false;
+        }
+        return transport->write_all(data, len);
+    }
+
+    bool send_psh_locked(uint32_t sid, const uint8_t* payload, size_t len) {
+        if (send_padding) {
+            auto scheme = scheme_cell->load();
+            uint32_t next_pkt = pkt_counter + 1;
+            pkt_counter = next_pkt;
+            if (next_pkt < scheme->stop) {
+                std::vector<uint8_t> frames;
+                frames.reserve(len + ((len / kMaxFrameData) + 1) * kFrameHeaderSize);
+                append_psh_frames(frames, sid, payload, len);
+                auto sizes = scheme->record_sizes(next_pkt);
+                return emit_padded_packet(*transport, frames.data(), frames.size(), sizes);
+            }
+            send_padding = false;
+        }
+        return transport->send_psh_data(sid, payload, len);
+    }
+
+    void notify_all_streams_settings() {
+        std::vector<std::shared_ptr<ClientStreamState>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex);
+            snapshot.reserve(streams.size());
+            for (auto& [id, st] : streams) {
+                snapshot.push_back(st);
+            }
+        }
+        for (auto& st : snapshot) {
+            std::lock_guard<std::mutex> rlock(st->rx_mutex);
+            st->rx_cv.notify_all();
+        }
+    }
+
+    void fail_all_streams(bool as_error) {
+        dead.store(true, std::memory_order_release);
+        std::vector<std::shared_ptr<ClientStreamState>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex);
+            snapshot.reserve(streams.size());
+            for (auto& [id, st] : streams) {
+                snapshot.push_back(st);
+            }
+            streams.clear();
+        }
+        for (auto& st : snapshot) {
+            {
+                std::lock_guard<std::mutex> rlock(st->rx_mutex);
+                if (as_error) st->stream_error = true;
+                st->session_eof = true;
+            }
+            st->rx_cv.notify_all();
+        }
+    }
+
+    void close_transport() {
+        dead.store(true, std::memory_order_release);
+        if (transport) {
+            transport->close();
+        }
+    }
+};
+
+class AnyTlsClientPool {
+public:
+    ~AnyTlsClientPool() {
+        std::vector<std::shared_ptr<PooledClientSession>> to_close;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+            for (auto& s : sessions_) {
+                if (s->active_streams.load(std::memory_order_acquire) == 0) {
+                    to_close.push_back(s);
+                }
+            }
+            sessions_.clear();
+        }
+        for (auto& s : to_close) {
+            s->close_transport();
+        }
+    }
+
+    std::shared_ptr<PooledClientSession> try_acquire() {
+        const int64_t now_ms = steady_now_ms();
+        const int64_t idle_limit_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(kClientPoolIdleTimeout).count();
+        std::shared_ptr<PooledClientSession> chosen;
+        std::vector<std::shared_ptr<PooledClientSession>> to_close;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_) return nullptr;
+
+            size_t idle_kept = 0;
+            for (auto it = sessions_.begin(); it != sessions_.end();) {
+                auto& s = *it;
+                bool is_dead = s->dead.load(std::memory_order_acquire);
+                size_t active = s->active_streams.load(std::memory_order_acquire);
+                int64_t last_ms = s->last_used_ms.load(std::memory_order_acquire);
+                bool expired = (active == 0 && (now_ms - last_ms) > idle_limit_ms);
+                if (is_dead || expired) {
+                    to_close.push_back(s);
+                    it = sessions_.erase(it);
+                    continue;
+                }
+                if (!chosen && active < kMaxStreamsPerSession) {
+                    s->active_streams.fetch_add(1, std::memory_order_acq_rel);
+                    s->last_used_ms.store(now_ms, std::memory_order_release);
+                    chosen = s;
+                    ++it;
+                    continue;
+                }
+                if (active == 0) {
+                    if (idle_kept >= kMaxIdlePooledSessions) {
+                        to_close.push_back(s);
+                        it = sessions_.erase(it);
+                        continue;
+                    }
+                    ++idle_kept;
+                }
+                ++it;
+            }
+        }
+
+        for (auto& s : to_close) {
+            s->close_transport();
+        }
+        return chosen;
+    }
+
+    void add_session(const std::shared_ptr<PooledClientSession>& s) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) return;
+        sessions_.push_back(s);
+    }
+
+    void remove_session(const std::shared_ptr<PooledClientSession>& s) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sessions_.erase(std::remove(sessions_.begin(), sessions_.end(), s), sessions_.end());
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::shared_ptr<PooledClientSession>> sessions_;
+    bool closed_{false};
+};
+
+void run_client_reader_loop(const std::shared_ptr<PooledClientSession>& session) {
     std::vector<uint8_t> frame_buf;
     for (;;) {
         FrameHeader hdr;
-        if (!state->transport->read_frame_header(hdr)) {
+        if (!session->transport->read_frame_header(hdr)) {
             break;
         }
         if (hdr.length > 0) {
             if (frame_buf.size() < hdr.length) {
                 frame_buf.resize(hdr.length);
             }
-            if (!state->transport->read_exact(frame_buf.data(), hdr.length)) {
+            if (!session->transport->read_exact(frame_buf.data(), hdr.length)) {
                 break;
             }
         }
@@ -420,49 +643,78 @@ void run_client_reader_loop(const std::shared_ptr<ClientSessionState>& state) {
                 break;
 
             case CmdSyn:
-                // mihomo client immediately closes server-initiated streams with FIN.
-                state->transport->send_frame(CmdFin, hdr.stream_id, nullptr, 0);
+                // Client immediately closes server-initiated streams with FIN.
+                session->transport->send_frame(CmdFin, hdr.stream_id, nullptr, 0);
                 break;
 
             case CmdPsh: {
-                if (hdr.stream_id != 1 || hdr.length == 0) break;
-                size_t offset = 0;
-                while (offset < hdr.length) {
-                    std::unique_lock<std::mutex> lock(state->rx_mutex);
-                    state->space_cv.wait(lock, [&] {
-                        return state->local_closed || state->remote_fin ||
-                               state->rx_ring.free_space() > 0;
-                    });
-                    if (state->local_closed || state->remote_fin) break;
-                    offset += state->rx_ring.push_up_to(frame_buf.data() + offset,
-                                                        hdr.length - offset);
-                    lock.unlock();
-                    state->rx_cv.notify_all();
+                if (hdr.length == 0) break;
+                std::shared_ptr<ClientStreamState> stream;
+                {
+                    std::lock_guard<std::mutex> lock(session->streams_mutex);
+                    auto it = session->streams.find(hdr.stream_id);
+                    if (it != session->streams.end()) {
+                        stream = it->second;
+                    }
+                }
+                if (!stream) break;
+                bool overflowed = false;
+                {
+                    std::lock_guard<std::mutex> lock(stream->rx_mutex);
+                    // AnyTLS v1 servers do not send CmdSynAck; receiving CmdPsh
+                    // proves the stream is connected.
+                    if (!stream->synack_seen) {
+                        stream->synack_seen = true;
+                    }
+                    if (!stream->local_closed && !stream->remote_fin) {
+                        if (hdr.length > stream->rx_ring.free_space()) {
+                            overflowed = true;
+                            stream->stream_error = true;
+                            stream->remote_fin = true;
+                            stream->rx_ring.clear_and_release();
+                        } else {
+                            stream->rx_ring.push_up_to(frame_buf.data(), hdr.length);
+                        }
+                    }
+                }
+                stream->rx_cv.notify_all();
+                if (overflowed) {
+                    {
+                        std::lock_guard<std::mutex> lock(session->streams_mutex);
+                        auto it = session->streams.find(hdr.stream_id);
+                        if (it != session->streams.end() && it->second == stream) {
+                            session->streams.erase(it);
+                        }
+                    }
+                    session->transport->send_frame(CmdFin, hdr.stream_id, nullptr, 0);
                 }
                 break;
             }
 
             case CmdFin: {
-                if (hdr.stream_id == 1) {
-                    {
-                        std::lock_guard<std::mutex> lock(state->rx_mutex);
-                        state->remote_fin = true;
+                std::shared_ptr<ClientStreamState> stream;
+                {
+                    std::lock_guard<std::mutex> lock(session->streams_mutex);
+                    auto it = session->streams.find(hdr.stream_id);
+                    if (it != session->streams.end()) {
+                        stream = it->second;
+                        session->streams.erase(it);
                     }
-                    state->rx_cv.notify_all();
-                    state->space_cv.notify_all();
+                }
+                if (stream) {
+                    {
+                        std::lock_guard<std::mutex> lock(stream->rx_mutex);
+                        stream->remote_fin = true;
+                    }
+                    stream->rx_cv.notify_all();
                 }
                 break;
             }
 
             case CmdAlert: {
                 if (hdr.length > 0) {
-                    {
-                        std::lock_guard<std::mutex> lock(state->rx_mutex);
-                        state->stream_error = true;
-                        state->session_eof = true;
-                    }
-                    state->rx_cv.notify_all();
-                    state->space_cv.notify_all();
+                    session->fail_all_streams(/*as_error=*/true);
+                    session->close_transport();
                     return;
                 }
                 break;
@@ -470,30 +722,42 @@ void run_client_reader_loop(const std::shared_ptr<ClientSessionState>& state) {
 
             case CmdUpdatePaddingScheme: {
                 if (hdr.length > 0) {
-                    state->scheme_cell->update(frame_buf.data(), hdr.length);
+                    session->scheme_cell->update(frame_buf.data(), hdr.length);
                 }
                 break;
             }
 
             case CmdSynAck: {
-                if (hdr.stream_id == 1) {
-                    {
-                        std::lock_guard<std::mutex> lock(state->rx_mutex);
-                        state->synack_seen = true;
+                std::shared_ptr<ClientStreamState> stream;
+                {
+                    std::lock_guard<std::mutex> lock(session->streams_mutex);
+                    auto it = session->streams.find(hdr.stream_id);
+                    if (it != session->streams.end()) {
+                        stream = it->second;
                         if (hdr.length > 0) {
-                            state->stream_error = true;
-                            state->remote_fin = true;
+                            session->streams.erase(it);
                         }
                     }
-                    state->rx_cv.notify_all();
-                    state->space_cv.notify_all();
+                }
+                if (stream) {
+                    {
+                        std::lock_guard<std::mutex> lock(stream->rx_mutex);
+                        stream->synack_seen = true;
+                        if (hdr.length > 0) {
+                            stream->stream_error = true;
+                            stream->remote_fin = true;
+                        }
+                    }
+                    stream->rx_cv.notify_all();
                 }
                 break;
             }
 
             case CmdHeartRequest:
-                if (!state->transport->send_frame(CmdHeartResponse, hdr.stream_id, nullptr, 0)) {
-                    break;
+                if (!session->transport->send_frame(CmdHeartResponse, hdr.stream_id, nullptr, 0)) {
+                    session->fail_all_streams(/*as_error=*/false);
+                    session->close_transport();
+                    return;
                 }
                 break;
 
@@ -505,13 +769,13 @@ void run_client_reader_loop(const std::shared_ptr<ClientSessionState>& state) {
                     auto kv = parse_string_map(frame_buf.data(), hdr.length);
                     if (auto it = kv.find("v"); it != kv.end()) {
                         if (auto v = parse_go_int(it->second); v.has_value() && *v > 0) {
-                            std::lock_guard<std::mutex> lock(state->rx_mutex);
-                            state->peer_version =
-                                static_cast<uint8_t>(std::min<int64_t>(*v, 255));
-                            state->server_settings_seen = true;
+                            session->peer_version.store(
+                                static_cast<uint8_t>(std::min<int64_t>(*v, 255)),
+                                std::memory_order_release);
+                            session->server_settings_seen.store(true, std::memory_order_release);
+                            session->notify_all_streams_settings();
                         }
                     }
-                    state->rx_cv.notify_all();
                 }
                 break;
             }
@@ -521,149 +785,169 @@ void run_client_reader_loop(const std::shared_ptr<ClientSessionState>& state) {
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(state->rx_mutex);
-        state->session_eof = true;
-    }
-    state->rx_cv.notify_all();
-    state->space_cv.notify_all();
+    session->fail_all_streams(/*as_error=*/false);
+    session->close_transport();
 }
 
 class AnyTlsClientStream final : public InboundStream {
 public:
-    explicit AnyTlsClientStream(std::shared_ptr<ClientSessionState> state)
-        : state_(std::move(state)) {}
+    AnyTlsClientStream(std::shared_ptr<PooledClientSession> session,
+                       std::shared_ptr<ClientStreamState> stream,
+                       std::weak_ptr<AnyTlsClientPool> pool)
+        : session_(std::move(session)),
+          stream_(std::move(stream)),
+          pool_(std::move(pool)) {}
 
     ~AnyTlsClientStream() override {
         bool send_fin = false;
         {
-            std::lock_guard<std::mutex> lock(state_->rx_mutex);
-            if (!state_->local_closed) {
-                state_->local_closed = true;
-                send_fin = !state_->remote_fin && !state_->session_eof;
+            std::lock_guard<std::mutex> lock(stream_->rx_mutex);
+            if (!stream_->local_closed) {
+                stream_->local_closed = true;
             }
-            state_->rx_ring.clear_and_release();
+            if (!stream_->fin_sent && !stream_->remote_fin && !stream_->session_eof) {
+                stream_->fin_sent = true;
+                send_fin = true;
+            }
+            stream_->rx_ring.clear_and_release();
         }
-        state_->rx_cv.notify_all();
-        state_->space_cv.notify_all();
+        stream_->rx_cv.notify_all();
+
         {
-            std::lock_guard<std::mutex> tx_lock(state_->tx_mutex);
-            if (send_fin) {
-                state_->transport->send_frame(CmdFin, 1, nullptr, 0);
+            std::lock_guard<std::mutex> slock(session_->streams_mutex);
+            auto it = session_->streams.find(stream_->stream_id);
+            if (it != session_->streams.end() && it->second == stream_) {
+                session_->streams.erase(it);
             }
-            std::vector<uint8_t>().swap(state_->udp_tx_buf);
         }
-        state_->transport->close();
+
+        if (send_fin && !session_->dead.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> tx_lock(session_->tx_mutex);
+            session_->transport->send_frame(CmdFin, stream_->stream_id, nullptr, 0);
+        }
+
+        session_->last_used_ms.store(steady_now_ms(), std::memory_order_release);
+        size_t remaining = session_->active_streams.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (remaining == 0 && (session_->dead.load(std::memory_order_acquire) || pool_.expired())) {
+            session_->close_transport();
+        }
+    }
+
+    void close_write() override {
+        bool send_fin = false;
+        bool wake_reader = false;
+        {
+            std::lock_guard<std::mutex> lock(stream_->rx_mutex);
+            if (stream_->is_udp) {
+                stream_->local_closed = true;
+                stream_->rx_ring.clear_and_release();
+                wake_reader = true;
+            }
+            if (!stream_->fin_sent && !stream_->remote_fin && !stream_->session_eof) {
+                stream_->fin_sent = true;
+                send_fin = true;
+            }
+        }
+        if (wake_reader) {
+            stream_->rx_cv.notify_all();
+        }
+        if (send_fin && !session_->dead.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> tx_lock(session_->tx_mutex);
+            session_->transport->send_frame(CmdFin, stream_->stream_id, nullptr, 0);
+        }
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
-        std::unique_lock<std::mutex> lock(state_->rx_mutex);
+        std::unique_lock<std::mutex> lock(stream_->rx_mutex);
 
-        if (state_->is_udp) {
+        if (stream_->is_udp) {
             for (;;) {
-                if (state_->local_closed || state_->stream_error) {
-                    state_->rx_ring.clear_and_release();
+                if (stream_->local_closed || stream_->stream_error) {
+                    stream_->rx_ring.clear_and_release();
                     return 0;
                 }
-                if (state_->rx_ring.size() >= 2) {
-                    size_t dgram_len = (size_t(state_->rx_ring.byte_at(0)) << 8) |
-                                       size_t(state_->rx_ring.byte_at(1));
-                    if (state_->rx_ring.size() >= 2 + dgram_len) {
-                        state_->rx_ring.consume(2);
+                if (stream_->rx_ring.size() >= 2) {
+                    size_t dgram_len = (size_t(stream_->rx_ring.byte_at(0)) << 8) |
+                                       size_t(stream_->rx_ring.byte_at(1));
+                    if (stream_->rx_ring.size() >= 2 + dgram_len) {
+                        stream_->rx_ring.consume(2);
                         size_t copied = std::min(capacity, dgram_len);
                         if (copied > 0) {
-                            state_->rx_ring.pop(buffer, copied);
+                            stream_->rx_ring.pop(buffer, copied);
                         }
                         if (dgram_len > copied) {
-                            state_->rx_ring.consume(dgram_len - copied);
+                            stream_->rx_ring.consume(dgram_len - copied);
                         }
-                        if (state_->rx_ring.empty() &&
-                            (state_->remote_fin || state_->session_eof)) {
-                            state_->rx_ring.clear_and_release();
+                        if (stream_->rx_ring.empty() &&
+                            (stream_->remote_fin || stream_->session_eof)) {
+                            stream_->rx_ring.clear_and_release();
                         }
-                        lock.unlock();
-                        state_->space_cv.notify_all();
                         return copied;
                     }
                 }
-                if (state_->remote_fin || state_->session_eof) {
-                    state_->rx_ring.clear_and_release();
+                if (stream_->remote_fin || stream_->session_eof) {
+                    stream_->rx_ring.clear_and_release();
                     return 0;
                 }
-                state_->rx_cv.wait(lock);
+                stream_->rx_cv.wait(lock);
             }
         }
 
-        state_->rx_cv.wait(lock, [&] {
-            return !state_->rx_ring.empty() || state_->remote_fin || state_->session_eof ||
-                   state_->local_closed || state_->stream_error;
+        stream_->rx_cv.wait(lock, [&] {
+            return !stream_->rx_ring.empty() || stream_->remote_fin || stream_->session_eof ||
+                   stream_->local_closed || stream_->stream_error;
         });
-        if (state_->local_closed || state_->stream_error || state_->rx_ring.empty()) {
-            if (state_->rx_ring.empty()) state_->rx_ring.clear_and_release();
+        if (stream_->local_closed || stream_->stream_error || stream_->rx_ring.empty()) {
+            if (stream_->rx_ring.empty()) stream_->rx_ring.clear_and_release();
             return 0;
         }
 
-        size_t copied = state_->rx_ring.pop(buffer, capacity);
-        if (state_->rx_ring.empty() && (state_->remote_fin || state_->session_eof)) {
-            state_->rx_ring.clear_and_release();
+        size_t copied = stream_->rx_ring.pop(buffer, capacity);
+        if (stream_->rx_ring.empty() && (stream_->remote_fin || stream_->session_eof)) {
+            stream_->rx_ring.clear_and_release();
         }
-        lock.unlock();
-        state_->space_cv.notify_all();
         return copied;
     }
 
     size_t write(const uint8_t* data, size_t length) override {
         {
-            std::lock_guard<std::mutex> lock(state_->rx_mutex);
-            if (state_->local_closed || state_->remote_fin || state_->session_eof ||
-                state_->stream_error) {
+            std::lock_guard<std::mutex> lock(stream_->rx_mutex);
+            if (stream_->local_closed || stream_->remote_fin || stream_->session_eof ||
+                stream_->stream_error) {
                 return 0;
             }
         }
+        if (session_->dead.load(std::memory_order_acquire)) return 0;
 
-        if (state_->is_udp) {
+        if (stream_->is_udp) {
             if (length > 0xFFFF) return 0;
-            std::lock_guard<std::mutex> lock(state_->tx_mutex);
+            std::lock_guard<std::mutex> lock(session_->tx_mutex);
             const size_t total = 2 + length;
-            if (state_->udp_tx_buf.size() < total) {
-                state_->udp_tx_buf.resize(total);
+            if (session_->udp_tx_buf.size() < total) {
+                session_->udp_tx_buf.resize(total);
             }
-            state_->udp_tx_buf[0] = static_cast<uint8_t>((length >> 8) & 0xFF);
-            state_->udp_tx_buf[1] = static_cast<uint8_t>(length & 0xFF);
+            session_->udp_tx_buf[0] = static_cast<uint8_t>((length >> 8) & 0xFF);
+            session_->udp_tx_buf[1] = static_cast<uint8_t>(length & 0xFF);
             if (length > 0 && data != nullptr) {
-                std::memcpy(state_->udp_tx_buf.data() + 2, data, length);
+                std::memcpy(session_->udp_tx_buf.data() + 2, data, length);
             }
-            if (!send_client_payload_locked(state_->udp_tx_buf.data(), total)) return 0;
+            if (!session_->send_psh_locked(stream_->stream_id, session_->udp_tx_buf.data(), total)) {
+                return 0;
+            }
             return length;
         }
 
         if (length == 0) return 0;
-        std::lock_guard<std::mutex> lock(state_->tx_mutex);
-        if (!send_client_payload_locked(data, length)) return 0;
+        std::lock_guard<std::mutex> lock(session_->tx_mutex);
+        if (!session_->send_psh_locked(stream_->stream_id, data, length)) return 0;
         return length;
     }
 
 private:
-    bool send_client_payload_locked(const uint8_t* payload, size_t len) {
-        if (state_->send_padding) {
-            auto scheme = state_->scheme_cell->load();
-            uint32_t next_pkt = state_->pkt_counter + 1;
-            state_->pkt_counter = next_pkt;
-            if (next_pkt < scheme->stop) {
-                std::vector<uint8_t> frames;
-                frames.reserve(len + ((len / kMaxFrameData) + 1) * kFrameHeaderSize);
-                append_psh_frames(frames, 1, payload, len);
-                auto sizes = scheme->record_sizes(next_pkt);
-                return emit_padded_packet(*state_->transport, frames.data(), frames.size(),
-                                          sizes);
-            }
-            state_->send_padding = false;
-        }
-        return state_->transport->send_psh_data(1, payload, len);
-    }
-
-    std::shared_ptr<ClientSessionState> state_;
+    std::shared_ptr<PooledClientSession> session_;
+    std::shared_ptr<ClientStreamState> stream_;
+    std::weak_ptr<AnyTlsClientPool> pool_;
 };
 
 }  // namespace
@@ -847,6 +1131,21 @@ void AnyTlsInbound::untrack_connection(int fd) {
     conn_cv_.notify_all();
 }
 
+bool AnyTlsInbound::track_worker() {
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    if (stopping_.load(std::memory_order_acquire)) return false;
+    ++active_workers_;
+    return true;
+}
+
+void AnyTlsInbound::untrack_worker() {
+    {
+        std::lock_guard<std::mutex> lock(conn_mutex_);
+        if (active_workers_ > 0) --active_workers_;
+    }
+    conn_cv_.notify_all();
+}
+
 void AnyTlsInbound::serve() {
     while (!stopping_.load(std::memory_order_acquire)) {
         int fd = ::accept(listen_fd_, nullptr, nullptr);
@@ -924,8 +1223,10 @@ bool AnyTlsInbound::authenticate(TransportIo& transport,
                                  std::shared_ptr<const std::string>& account,
                                  std::array<uint8_t, 32>& user_hash) {
     // Wire format: sha256(password)[32] | BE16(padding0_len) | zero_padding[padding0_len]
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kHandshakeDeadlineMs);
     uint8_t header[34]{};
-    if (!transport.read_exact(header, sizeof header)) return false;
+    if (!transport.read_exact_deadline(header, sizeof header, deadline)) return false;
 
     std::memcpy(user_hash.data(), header, 32);
     uint16_t padding_len = static_cast<uint16_t>((uint16_t(header[32]) << 8) | header[33]);
@@ -941,7 +1242,7 @@ bool AnyTlsInbound::authenticate(TransportIo& transport,
     uint8_t discard[256];
     while (rem_pad > 0) {
         size_t step = std::min(rem_pad, sizeof discard);
-        if (!transport.read_exact(discard, step)) return false;
+        if (!transport.read_exact_deadline(discard, step, deadline)) return false;
         rem_pad -= step;
     }
     return true;
@@ -961,7 +1262,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
 
     auto close_and_retire_stream = [&](uint32_t sid,
                                        const std::shared_ptr<ServerStreamEntry>& entry,
-                                       bool send_fin) {
+                                       bool send_fin, bool discard_buffered = false) {
         bool removed = false;
         {
             std::lock_guard<std::mutex> lock(table->mutex);
@@ -970,6 +1271,13 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 table->streams.erase(it);
                 removed = true;
             }
+        }
+        if (discard_buffered && entry->tcp_stream) {
+            bool local_fin = entry->tcp_stream->close_locally();
+            if (removed && send_fin && local_fin) {
+                transport->send_frame(CmdFin, sid, nullptr, 0);
+            }
+            return;
         }
         entry->close_from_peer();
         if (removed && send_fin) {
@@ -990,6 +1298,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
             if (it != entry->uot_legs.end() && !it->second->is_closed()) {
                 leg = it->second;
             } else {
+                if (!track_worker()) return;
                 leg = std::make_shared<AnyTlsUdpLegStream>(
                     entry->id, transport, dst_host, dst_port, entry->uot_is_connect);
                 entry->uot_legs[key] = leg;
@@ -1001,6 +1310,10 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
         if (created) {
             Handoff flow{tag_, *account, Destination{dst_host, dst_port, Transport::Udp}, leg};
             std::thread([this, flow = std::move(flow), entry, key, leg]() mutable {
+                struct WorkerGuard {
+                    AnyTlsInbound* self;
+                    ~WorkerGuard() { self->untrack_worker(); }
+                } guard{this};
                 outbound_.dispatch_node(std::move(flow), stats_);
                 leg->close();
                 std::lock_guard<std::mutex> lock(entry->legs_mutex);
@@ -1020,7 +1333,10 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
         while (cur_len > 0 || entry->phase != ServerStreamPhase::TcpData) {
             if (entry->phase == ServerStreamPhase::TcpData) {
                 if (cur_len > 0 && entry->tcp_stream) {
-                    entry->tcp_stream->push(cur, cur_len);
+                    if (!entry->tcp_stream->try_push(cur, cur_len)) {
+                        close_and_retire_stream(entry->id, entry, /*send_fin=*/true,
+                                                /*discard_buffered=*/true);
+                    }
                 }
                 return;
             }
@@ -1067,14 +1383,13 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                     return;
                 }
 
-                // Per AnyTLS v2 spec, reply SYNACK immediately once target address parses.
-                if (peer_version >= 2) {
-                    if (!transport->send_frame(CmdSynAck, entry->id, nullptr, 0)) {
-                        return;
-                    }
-                }
-
                 if (is_uot_v2 || is_uot_v1) {
+                    // For UoT streams, routing happens per-datagram, so acknowledge once accepted.
+                    if (peer_version >= 2) {
+                        if (!transport->send_frame(CmdSynAck, entry->id, nullptr, 0)) {
+                            return;
+                        }
+                    }
                     if (entry->pending_buf.empty()) {
                         if (parse_len > decoded.consumed) {
                             entry->pending_buf.assign(parse_ptr + decoded.consumed,
@@ -1095,15 +1410,21 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                     continue;
                 }
 
-                // Regular TCP stream.
-                if (!is_current_user(user_hash, account)) {
+                // Regular TCP stream: defer CmdSynAck until Outbound::report_connect(ok).
+                if (!is_current_user(user_hash, account) || !track_worker()) {
                     close_and_retire_stream(entry->id, entry, /*send_fin=*/true);
                     return;
                 }
 
-                auto tcp_stream = std::make_shared<AnyTlsTcpStream>(entry->id, transport);
+                auto tcp_stream = std::make_shared<AnyTlsTcpStream>(
+                    entry->id, transport, /*expect_synack=*/peer_version >= 2);
                 if (parse_len > decoded.consumed) {
-                    tcp_stream->push(parse_ptr + decoded.consumed, parse_len - decoded.consumed);
+                    if (!tcp_stream->try_push(parse_ptr + decoded.consumed,
+                                              parse_len - decoded.consumed)) {
+                        untrack_worker();
+                        close_and_retire_stream(entry->id, entry, /*send_fin=*/true);
+                        return;
+                    }
                 }
                 if (!entry->pending_buf.empty()) {
                     std::vector<uint8_t>().swap(entry->pending_buf);
@@ -1116,18 +1437,23 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 uint32_t sid = entry->id;
                 std::thread([this, flow = std::move(flow), table, transport, entry, tcp_stream,
                              sid]() mutable {
-                    outbound_.dispatch_node(std::move(flow), stats_);
+                    struct WorkerGuard {
+                        AnyTlsInbound* self;
+                        ~WorkerGuard() { self->untrack_worker(); }
+                    } guard{this};
+                    bool ok = outbound_.dispatch_node(std::move(flow), stats_);
+                    if (!ok) {
+                        tcp_stream->report_connect(false);
+                    }
                     bool send_fin = tcp_stream->close_locally();
-                    bool removed = false;
                     {
                         std::lock_guard<std::mutex> lock(table->mutex);
                         auto it = table->streams.find(sid);
                         if (it != table->streams.end() && it->second == entry) {
                             table->streams.erase(it);
-                            removed = true;
                         }
                     }
-                    if (removed && send_fin) {
+                    if (send_fin) {
                         transport->send_frame(CmdFin, sid, nullptr, 0);
                     }
                 }).detach();
@@ -1355,9 +1681,10 @@ teardown:
 
 LandFn make_anytls_landing(AnyTlsLandingConfig config) {
     auto scheme_cell = std::make_shared<PaddingSchemeCell>();
+    auto pool = std::make_shared<AnyTlsClientPool>();
 
-    return [cfg = std::move(config),
-            scheme_cell](const Destination& destination) -> std::shared_ptr<InboundStream> {
+    return [cfg = std::move(config), scheme_cell,
+            pool](const Destination& destination) -> std::shared_ptr<InboundStream> {
         if (cfg.address.empty() || cfg.port == 0 || cfg.password.empty()) {
             return nullptr;
         }
@@ -1392,6 +1719,158 @@ LandFn make_anytls_landing(AnyTlsLandingConfig config) {
             }
         }
 
+        enum class OpenResult { Ok, RetryFresh, HardFail };
+
+        auto open_on_session =
+            [&](const std::shared_ptr<PooledClientSession>& session, bool is_fresh,
+                std::shared_ptr<InboundStream>& out_stream) -> OpenResult {
+            auto stream = std::make_shared<ClientStreamState>();
+            stream->is_udp = is_udp;
+
+            uint32_t sid = 0;
+            bool write_ok = false;
+            {
+                std::lock_guard<std::mutex> tx_lock(session->tx_mutex);
+                sid = session->next_stream_id++;
+                if (sid == 0) {
+                    session->dead.store(true, std::memory_order_release);
+                    session->active_streams.fetch_sub(1, std::memory_order_acq_rel);
+                    pool->remove_session(session);
+                    return OpenResult::RetryFresh;
+                }
+                stream->stream_id = sid;
+                {
+                    std::lock_guard<std::mutex> slock(session->streams_mutex);
+                    session->streams[sid] = stream;
+                }
+
+                if (is_fresh) {
+                    auto scheme = scheme_cell->load();
+                    // Packet 0: sha256(password)[32] | BE16(pad0_len) | zero_padding[pad0_len]
+                    auto pkt0_sizes = scheme->record_sizes(0);
+                    uint16_t pad0 = 30;
+                    if (!pkt0_sizes.empty() && pkt0_sizes[0] >= 0 && pkt0_sizes[0] <= 0xFFFF) {
+                        pad0 = static_cast<uint16_t>(pkt0_sizes[0]);
+                    }
+                    auto pw_hash = sha256_bytes(cfg.password.data(), cfg.password.size());
+                    std::vector<uint8_t> auth_wire;
+                    auth_wire.reserve(34 + pad0);
+                    auth_wire.insert(auth_wire.end(), pw_hash.begin(), pw_hash.end());
+                    auth_wire.push_back(static_cast<uint8_t>((pad0 >> 8) & 0xFF));
+                    auth_wire.push_back(static_cast<uint8_t>(pad0 & 0xFF));
+                    auth_wire.resize(34 + pad0, 0);
+                    if (session->transport->write_all(auth_wire.data(), auth_wire.size())) {
+                        // Packet 1: cmdSettings(v=2...) + cmdSYN(sid) + cmdPSH(sid, target_payload)
+                        std::string settings_text =
+                            "v=2\nclient=kerlico/2.0\npadding-md5=" + scheme->md5;
+                        std::vector<uint8_t> pkt1;
+                        pkt1.reserve(7 + settings_text.size() + 7 + 7 + target_payload.size());
+                        append_frame(pkt1, CmdSettings, 0,
+                                     reinterpret_cast<const uint8_t*>(settings_text.data()),
+                                     settings_text.size());
+                        append_frame(pkt1, CmdSyn, sid, nullptr, 0);
+                        append_frame(pkt1, CmdPsh, sid, target_payload.data(),
+                                     target_payload.size());
+
+                        session->pkt_counter = 1;
+                        session->send_padding = (1 < scheme->stop);
+                        if (1 < scheme->stop) {
+                            write_ok = emit_padded_packet(*session->transport, pkt1.data(),
+                                                          pkt1.size(), scheme->record_sizes(1));
+                        } else {
+                            write_ok = session->transport->write_all(pkt1.data(), pkt1.size());
+                        }
+                    }
+                } else {
+                    std::vector<uint8_t> open_frames;
+                    open_frames.reserve(7 + 7 + target_payload.size());
+                    append_frame(open_frames, CmdSyn, sid, nullptr, 0);
+                    append_frame(open_frames, CmdPsh, sid, target_payload.data(),
+                                 target_payload.size());
+                    write_ok =
+                        session->send_raw_packet_locked(open_frames.data(), open_frames.size());
+                }
+            }
+
+            if (!write_ok) {
+                {
+                    std::lock_guard<std::mutex> slock(session->streams_mutex);
+                    session->streams.erase(sid);
+                }
+                session->close_transport();
+                pool->remove_session(session);
+                session->active_streams.fetch_sub(1, std::memory_order_acq_rel);
+                return is_fresh ? OpenResult::HardFail : OpenResult::RetryFresh;
+            }
+
+            if (is_fresh) {
+                std::thread([session]() { run_client_reader_loop(session); }).detach();
+            }
+
+            // Wait with a bounded wall-clock deadline for server v=2 acknowledgement
+            // (CmdSynAck), v1 server settings (v < 2), or early CmdPsh data.
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(kHandshakeDeadlineMs);
+            bool timed_out = false;
+            bool stream_err = false;
+            bool got_eof = false;
+            bool got_fin_no_ack = false;
+            {
+                std::unique_lock<std::mutex> lock(stream->rx_mutex);
+                auto ready = [&] {
+                    return stream->synack_seen || stream->stream_error || stream->remote_fin ||
+                           stream->session_eof ||
+                           (session->server_settings_seen.load(std::memory_order_acquire) &&
+                            session->peer_version.load(std::memory_order_acquire) < 2);
+                };
+                if (!stream->rx_cv.wait_until(lock, deadline, ready)) {
+                    timed_out = true;
+                } else {
+                    stream_err = stream->stream_error;
+                    got_eof = stream->session_eof && !stream->synack_seen;
+                    got_fin_no_ack = stream->remote_fin && !stream->synack_seen;
+                }
+            }
+
+            if (timed_out || stream_err || got_eof || got_fin_no_ack) {
+                {
+                    std::lock_guard<std::mutex> slock(session->streams_mutex);
+                    session->streams.erase(sid);
+                }
+                if (is_fresh || timed_out || got_eof) {
+                    session->close_transport();
+                    pool->remove_session(session);
+                } else if (!session->dead.load(std::memory_order_acquire)) {
+                    session->last_used_ms.store(steady_now_ms(), std::memory_order_release);
+                }
+                size_t rem = session->active_streams.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                if (rem == 0 && (is_fresh || session->dead.load(std::memory_order_acquire))) {
+                    session->close_transport();
+                }
+                if (!is_fresh && got_eof && !stream_err) {
+                    return OpenResult::RetryFresh;
+                }
+                return OpenResult::HardFail;
+            }
+
+            if (is_fresh) {
+                session->transport->clear_read_timeout();
+                session->last_used_ms.store(steady_now_ms(), std::memory_order_release);
+                pool->add_session(session);
+            }
+            out_stream = std::make_shared<AnyTlsClientStream>(session, stream, pool);
+            return OpenResult::Ok;
+        };
+
+        // Try reusing a healthy pooled session first.
+        if (auto reused = pool->try_acquire()) {
+            std::shared_ptr<InboundStream> stream;
+            OpenResult res = open_on_session(reused, /*is_fresh=*/false, stream);
+            if (res == OpenResult::Ok) return stream;
+            if (res == OpenResult::HardFail) return nullptr;
+        }
+
+        // Open a fresh authenticated AnyTLS session.
         int fd = dial_tcp_host(cfg.address, cfg.port, cfg.dns.get(), kHandshakeTimeoutMs);
         if (fd < 0) return nullptr;
 
@@ -1403,72 +1882,17 @@ LandFn make_anytls_landing(AnyTlsLandingConfig config) {
         }
         if (!transport) return nullptr;
 
-        auto scheme = scheme_cell->load();
+        auto fresh = std::make_shared<PooledClientSession>();
+        fresh->transport = std::move(transport);
+        fresh->scheme_cell = scheme_cell;
+        fresh->active_streams.store(1, std::memory_order_release);
+        fresh->last_used_ms.store(steady_now_ms(), std::memory_order_release);
 
-        // Packet 0: sha256(password)[32] | BE16(pad0_len) | zero_padding[pad0_len]
-        auto pkt0_sizes = scheme->record_sizes(0);
-        uint16_t pad0 = 30;
-        if (!pkt0_sizes.empty() && pkt0_sizes[0] >= 0 && pkt0_sizes[0] <= 0xFFFF) {
-            pad0 = static_cast<uint16_t>(pkt0_sizes[0]);
+        std::shared_ptr<InboundStream> stream;
+        if (open_on_session(fresh, /*is_fresh=*/true, stream) == OpenResult::Ok) {
+            return stream;
         }
-        auto pw_hash = sha256_bytes(cfg.password.data(), cfg.password.size());
-        std::vector<uint8_t> auth_wire;
-        auth_wire.reserve(34 + pad0);
-        auth_wire.insert(auth_wire.end(), pw_hash.begin(), pw_hash.end());
-        auth_wire.push_back(static_cast<uint8_t>((pad0 >> 8) & 0xFF));
-        auth_wire.push_back(static_cast<uint8_t>(pad0 & 0xFF));
-        auth_wire.resize(34 + pad0, 0);
-        if (!transport->write_all(auth_wire.data(), auth_wire.size())) {
-            transport->close();
-            return nullptr;
-        }
-
-        // Packet 1: cmdSettings(v=2...) + cmdSYN(1) + cmdPSH(1, target_payload)
-        std::string settings_text = "v=2\nclient=kerlico/2.0\npadding-md5=" + scheme->md5;
-        std::vector<uint8_t> pkt1;
-        pkt1.reserve(7 + settings_text.size() + 7 + 7 + target_payload.size());
-        append_frame(pkt1, CmdSettings, 0,
-                     reinterpret_cast<const uint8_t*>(settings_text.data()), settings_text.size());
-        append_frame(pkt1, CmdSyn, 1, nullptr, 0);
-        append_frame(pkt1, CmdPsh, 1, target_payload.data(), target_payload.size());
-
-        auto state = std::make_shared<ClientSessionState>();
-        state->transport = transport;
-        state->scheme_cell = scheme_cell;
-        state->is_udp = is_udp;
-        state->pkt_counter = 1;
-        state->send_padding = (1 < scheme->stop);
-
-        bool pkt1_ok = false;
-        if (1 < scheme->stop) {
-            pkt1_ok =
-                emit_padded_packet(*transport, pkt1.data(), pkt1.size(), scheme->record_sizes(1));
-        } else {
-            pkt1_ok = transport->write_all(pkt1.data(), pkt1.size());
-        }
-        if (!pkt1_ok) {
-            transport->close();
-            return nullptr;
-        }
-
-        std::thread([state]() { run_client_reader_loop(state); }).detach();
-
-        // Wait (within handshake timeout) for server v=2 acknowledgement (cmdSYNACK / cmdServerSettings)
-        // so wrong AnyTLS/ShadowTLS passwords fail fast before returning an InboundStream.
-        {
-            std::unique_lock<std::mutex> lock(state->rx_mutex);
-            state->rx_cv.wait(lock, [&] {
-                return state->synack_seen || state->stream_error || state->session_eof;
-            });
-            if (state->stream_error || (!state->synack_seen && state->session_eof)) {
-                lock.unlock();
-                transport->close();
-                return nullptr;
-            }
-        }
-
-        transport->clear_read_timeout();
-        return std::make_shared<AnyTlsClientStream>(std::move(state));
+        return nullptr;
     };
 }
 

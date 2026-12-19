@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -37,6 +38,9 @@ constexpr size_t kMaxTlsPlain = 16384;
 constexpr size_t kMaxCoalescedPshData = kMaxTlsPlain - kFrameHeaderSize;
 constexpr size_t kTransportRxBufSize = 32 * 1024;
 constexpr int kHandshakeTimeoutMs = 10000;
+constexpr int kHandshakeDeadlineMs = 15000;
+constexpr int kSessionIdleTimeoutMs = 300000;
+constexpr int64_t kMaxPaddingSize = 1 << 20;  // 1 MiB
 
 constexpr std::string_view kUotV2Host = "sp.v2.udp-over-tcp.arpa";
 constexpr std::string_view kUotV1Host = "sp.udp-over-tcp.arpa";
@@ -64,8 +68,14 @@ struct FrameHeader {
 // Socket helpers.
 void set_tcp_defaults(int fd);
 void set_socket_timeouts(int fd, int timeout_ms);
+void set_socket_rcv_timeout(int fd, int timeout_ms);
+void set_session_idle_timeouts(int fd, int idle_ms = kSessionIdleTimeoutMs);
 ssize_t fd_read_some(int fd, uint8_t* buf, size_t len);
+ssize_t fd_read_some_deadline(int fd, uint8_t* buf, size_t len,
+                              std::chrono::steady_clock::time_point deadline);
 bool fd_read_exact(int fd, uint8_t* buf, size_t len);
+bool fd_read_exact_deadline(int fd, uint8_t* buf, size_t len,
+                            std::chrono::steady_clock::time_point deadline);
 bool fd_write_all(int fd, const uint8_t* data, size_t len);
 bool fd_writev_all(int fd, const uint8_t* hdr, size_t hdr_len, const uint8_t* body,
                    size_t body_len);
@@ -141,10 +151,13 @@ public:
 
     virtual ssize_t read_some(uint8_t* buf, size_t cap) = 0;
     bool read_exact(uint8_t* buf, size_t len);
+    bool read_exact_deadline(uint8_t* buf, size_t len,
+                             std::chrono::steady_clock::time_point deadline);
 
     bool write_all(const uint8_t* data, size_t len);
     virtual void close() = 0;
     virtual void clear_read_timeout() = 0;
+    virtual void set_read_timeout_ms(int timeout_ms) = 0;
 
     bool read_frame_header(FrameHeader& hdr);
     bool send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, size_t len);
@@ -171,6 +184,7 @@ public:
     ssize_t read_some(uint8_t* buf, size_t cap) override;
     void close() override;
     void clear_read_timeout() override;
+    void set_read_timeout_ms(int timeout_ms) override;
 
 protected:
     bool write_locked(const uint8_t* data, size_t len) override;
@@ -196,6 +210,7 @@ public:
     ssize_t read_some(uint8_t* buf, size_t cap) override;
     void close() override;
     void clear_read_timeout() override;
+    void set_read_timeout_ms(int timeout_ms) override;
 
 protected:
     bool write_locked(const uint8_t* data, size_t len) override;

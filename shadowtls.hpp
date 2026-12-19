@@ -56,6 +56,7 @@ public:
     ssize_t read_some(uint8_t* buf, size_t cap) override;
     void close() override;
     void clear_read_timeout() override;
+    void set_read_timeout_ms(int timeout_ms) override;
 
 protected:
     bool write_locked(const uint8_t* data, size_t len) override;
@@ -87,6 +88,7 @@ public:
     ssize_t read_some(uint8_t* buf, size_t cap) override;
     void close() override;
     void clear_read_timeout() override;
+    void set_read_timeout_ms(int timeout_ms) override;
 
 protected:
     bool write_locked(const uint8_t* data, size_t len) override;
