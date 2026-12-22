@@ -1,4 +1,5 @@
 #include "anytls.hpp"
+#include "../../core/socket_tune.hpp"
 
 #include "shadowtls.hpp"
 #include "wire.hpp"
@@ -1158,7 +1159,7 @@ void AnyTlsInbound::serve() {
             break;
         }
         track_connection(fd);
-        std::thread([this, fd]() { handle_connection(fd); }).detach();
+        spawn_detached_worker([this, fd]() { handle_connection(fd); });
     }
 }
 
@@ -1309,7 +1310,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
 
         if (created) {
             Handoff flow{tag_, *account, Destination{dst_host, dst_port, Transport::Udp}, leg};
-            std::thread([this, flow = std::move(flow), entry, key, leg]() mutable {
+            spawn_detached_worker([this, flow = std::move(flow), entry, key, leg]() mutable {
                 struct WorkerGuard {
                     AnyTlsInbound* self;
                     ~WorkerGuard() { self->untrack_worker(); }
@@ -1321,7 +1322,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 if (it != entry->uot_legs.end() && it->second == leg) {
                     entry->uot_legs.erase(it);
                 }
-            }).detach();
+            });
         }
     };
 
@@ -1435,8 +1436,8 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 Handoff flow{tag_, *account,
                              Destination{decoded.host, decoded.port, Transport::Tcp}, tcp_stream};
                 uint32_t sid = entry->id;
-                std::thread([this, flow = std::move(flow), table, transport, entry, tcp_stream,
-                             sid]() mutable {
+                spawn_detached_worker([this, flow = std::move(flow), table, transport, entry,
+                                       tcp_stream, sid]() mutable {
                     struct WorkerGuard {
                         AnyTlsInbound* self;
                         ~WorkerGuard() { self->untrack_worker(); }
@@ -1456,7 +1457,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                     if (send_fin) {
                         transport->send_frame(CmdFin, sid, nullptr, 0);
                     }
-                }).detach();
+                });
                 return;
             }
 

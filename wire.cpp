@@ -141,7 +141,16 @@ void set_session_idle_timeouts(int fd, int idle_ms) {
     if (fd < 0) return;
     int keepalive = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof keepalive);
-    set_socket_timeouts(fd, idle_ms);
+    // Use a 30s recv slice so steady-state reads check bidirectional (rx+tx)
+    // activity every 30s without aborting pure-downlink mux streams at 300s.
+    const int rcv_slice_ms = std::clamp(idle_ms / 10, 1000, 30000);
+    set_socket_rcv_timeout(fd, rcv_slice_ms);
+    struct timeval stv{};
+    if (idle_ms > 0) {
+        stv.tv_sec = idle_ms / 1000;
+        stv.tv_usec = static_cast<decltype(stv.tv_usec)>((idle_ms % 1000) * 1000);
+    }
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
 }
 
 ssize_t fd_read_some(int fd, uint8_t* buf, size_t len) {
@@ -644,7 +653,9 @@ bool TransportIo::read_exact_deadline(uint8_t* buf, size_t len,
 bool TransportIo::write_all(const uint8_t* data, size_t len) {
     if (len == 0) return true;
     std::lock_guard<std::mutex> lock(write_mutex_);
-    return write_locked(data, len);
+    bool ok = write_locked(data, len);
+    if (ok) note_io_activity();
+    return ok;
 }
 
 bool TransportIo::read_frame_header(FrameHeader& hdr) {
@@ -662,7 +673,9 @@ bool TransportIo::send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, siz
     auto hdr = encode_frame_header(cmd, sid, static_cast<uint16_t>(len));
     std::lock_guard<std::mutex> lock(write_mutex_);
     if (len == 0) {
-        return write_locked(hdr.data(), hdr.size());
+        bool ok = write_locked(hdr.data(), hdr.size());
+        if (ok) note_io_activity();
+        return ok;
     }
     const size_t total = kFrameHeaderSize + len;
     if (tx_scratch_.size() < total) {
@@ -674,7 +687,9 @@ bool TransportIo::send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, siz
     } else {
         std::memset(tx_scratch_.data() + kFrameHeaderSize, 0, len);
     }
-    return write_locked(tx_scratch_.data(), total);
+    bool ok = write_locked(tx_scratch_.data(), total);
+    if (ok) note_io_activity();
+    return ok;
 }
 
 bool TransportIo::send_psh_data(uint32_t sid, const uint8_t* data, size_t len) {
@@ -692,6 +707,7 @@ bool TransportIo::send_psh_data(uint32_t sid, const uint8_t* data, size_t len) {
         if (!write_locked(tx_scratch_.data(), kFrameHeaderSize + chunk)) {
             return false;
         }
+        note_io_activity();
         offset += chunk;
     }
     return true;
@@ -786,20 +802,33 @@ ssize_t PlainTcpTransport::read_some(uint8_t* buf, size_t cap) {
         rx_pos_ += n;
         return static_cast<ssize_t>(n);
     }
-    if (closed_.load(std::memory_order_acquire)) return 0;
-    if (cap >= kTransportRxBufSize) {
-        return fd_read_some(fd_, buf, cap);
+    for (;;) {
+        if (closed_.load(std::memory_order_acquire)) return 0;
+        if (cap >= kTransportRxBufSize) {
+            ssize_t got = fd_read_some(fd_, buf, cap);
+            if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                should_retry_idle_eagain()) {
+                continue;
+            }
+            if (got > 0) note_io_activity();
+            return got;
+        }
+        if (rx_buf_.size() < kTransportRxBufSize) {
+            rx_buf_.resize(kTransportRxBufSize);
+        }
+        ssize_t got = fd_read_some(fd_, rx_buf_.data(), kTransportRxBufSize);
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            should_retry_idle_eagain()) {
+            continue;
+        }
+        if (got <= 0) return got;
+        note_io_activity();
+        size_t n = std::min(cap, static_cast<size_t>(got));
+        std::memcpy(buf, rx_buf_.data(), n);
+        rx_pos_ = n;
+        rx_len_ = static_cast<size_t>(got);
+        return static_cast<ssize_t>(n);
     }
-    if (rx_buf_.size() < kTransportRxBufSize) {
-        rx_buf_.resize(kTransportRxBufSize);
-    }
-    ssize_t got = fd_read_some(fd_, rx_buf_.data(), kTransportRxBufSize);
-    if (got <= 0) return got;
-    size_t n = std::min(cap, static_cast<size_t>(got));
-    std::memcpy(buf, rx_buf_.data(), n);
-    rx_pos_ = n;
-    rx_len_ = static_cast<size_t>(got);
-    return static_cast<ssize_t>(n);
 }
 
 bool PlainTcpTransport::write_locked(const uint8_t* data, size_t len) {
@@ -816,10 +845,13 @@ void PlainTcpTransport::close() {
 }
 
 void PlainTcpTransport::clear_read_timeout() {
+    note_io_activity();
+    steady_idle_mode_.store(true, std::memory_order_relaxed);
     set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
 }
 
 void PlainTcpTransport::set_read_timeout_ms(int timeout_ms) {
+    steady_idle_mode_.store(false, std::memory_order_relaxed);
     set_socket_rcv_timeout(fd_, timeout_ms);
 }
 
@@ -1065,7 +1097,13 @@ ssize_t TlsTransport::read_some(uint8_t* buf, size_t cap) {
 
         ssize_t got = fd_read_some(fd_, raw, sizeof raw);
         if (got == 0) return 0;
-        if (got < 0) return -1;
+        if (got < 0) {
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && should_retry_idle_eagain()) {
+                continue;
+            }
+            return -1;
+        }
+        note_io_activity();
 
         {
             std::lock_guard<std::mutex> slock(ssl_mutex_);
@@ -1111,10 +1149,13 @@ void TlsTransport::close() {
 }
 
 void TlsTransport::clear_read_timeout() {
+    note_io_activity();
+    steady_idle_mode_.store(true, std::memory_order_relaxed);
     set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
 }
 
 void TlsTransport::set_read_timeout_ms(int timeout_ms) {
+    steady_idle_mode_.store(false, std::memory_order_relaxed);
     set_socket_rcv_timeout(fd_, timeout_ms);
 }
 

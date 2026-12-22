@@ -167,8 +167,24 @@ protected:
     // Invoked with `write_mutex_` held and `len > 0`.
     virtual bool write_locked(const uint8_t* data, size_t len) = 0;
 
+    static int64_t steady_now_sec() noexcept {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    void note_io_activity() noexcept {
+        last_io_sec_.store(steady_now_sec(), std::memory_order_relaxed);
+    }
+    bool should_retry_idle_eagain() const noexcept {
+        if (!steady_idle_mode_.load(std::memory_order_relaxed)) return false;
+        return (steady_now_sec() - last_io_sec_.load(std::memory_order_relaxed)) <
+               (kSessionIdleTimeoutMs / 1000);
+    }
+
     std::mutex write_mutex_;
     std::vector<uint8_t> tx_scratch_;
+    std::atomic<int64_t> last_io_sec_{steady_now_sec()};
+    std::atomic<bool> steady_idle_mode_{false};
 };
 
 // Emits a client packet sliced/padded into records according to `sizes`.
