@@ -890,7 +890,7 @@ void test_apply_v3_xor_alignments_and_lengths() {
     for (size_t align = 0; align < 16; ++align) {
         for (size_t len = 0; len <= 259; ++len) {
             auto orig = make_pattern(len, static_cast<uint8_t>(align * 13 + len));
-            std::memcpy(arena.data() + align, orig.data(), len);
+            if (len > 0) std::memcpy(arena.data() + align, orig.data(), len);
             anytls_internal::apply_v3_xor(arena.data() + align, len, mask);
             for (size_t i = 0; i < len; ++i) {
                 uint8_t expected = orig[i] ^ mask[i & 31];
