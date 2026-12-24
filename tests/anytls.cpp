@@ -7,9 +7,9 @@
 //   4. AnyTLS + ShadowTLS v1, v2, and v3: authenticated E2E TCP/UDP relay AND
 //      transparent fallback of unauthenticated TLS clients to the handshake server.
 
-#include "../anytls.hpp"
-#include "../shadowtls.hpp"
-#include "../wire.hpp"
+#include "anytls.hpp"
+#include "shadowtls.hpp"
+#include "wire.hpp"
 
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -1665,8 +1665,8 @@ int main() {
     uint16_t echo_port = start_echo();
     uint16_t tls_port = free_port();
 
-    std::string cert = load_test_artifact("anytls-test.crt");
-    std::string key = load_test_artifact("anytls-test.key");
+    std::string cert = load_test_artifact("test-cert.crt");
+    std::string key = load_test_artifact("test-cert.key");
     assert(!cert.empty() && !key.empty());
 
     Stats stats;

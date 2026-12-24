@@ -1,0 +1,30 @@
+{
+  "inbounds": [
+    {
+      "tag": "anytls-in",
+      "protocol": "anytls",
+      "listen": "0.0.0.0",
+      "port": 8443,
+      "settings": {
+        "certificate": "cert.pem",
+        "privateKey": "key.pem"
+      },
+      "users": [{ "email": "alice", "password": "REPLACE_ME" }]
+    },
+    {
+      "tag": "anytls-shadowtls-in",
+      "protocol": "anytls",
+      "listen": "0.0.0.0",
+      "port": 8444,
+      "settings": {
+        "shadowtls": {
+          "version": 3,
+          "password": "REPLACE_ME",
+          "handshakeServer": "www.microsoft.com:443",
+          "strictSni": ["www.microsoft.com"]
+        }
+      },
+      "users": [{ "email": "alice", "password": "REPLACE_ME" }]
+    }
+  ]
+}

@@ -9,9 +9,9 @@
 ///   TCP:     SOCKS target address on a stream's first PSH bytes
 ///   UDP:     sing udp-over-tcp v2 ("sp.v2.udp-over-tcp.arpa") and v1
 
-#include "../../core/domain.hpp"
-#include "../../dns/dns.hpp"
-#include "../../outbound/outbound.hpp"
+#include "kerlico/core/domain.hpp"
+#include "kerlico/dns/dns.hpp"
+#include "kerlico/outbound/outbound.hpp"
 
 #include <openssl/ssl.h>
 
