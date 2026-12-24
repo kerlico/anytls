@@ -1,6 +1,7 @@
 #pragma once
 
 #include "anytls.hpp"
+#include "kerlico/core/fast_containers.hpp"
 
 #include <array>
 #include <atomic>
@@ -35,6 +36,7 @@ enum Command : uint8_t {
 constexpr size_t kFrameHeaderSize = 7;
 constexpr size_t kMaxFrameData = 0xFFFF;
 constexpr size_t kMaxTlsPlain = 16384;
+constexpr size_t kMaxBatchRecords = 4;
 constexpr size_t kMaxCoalescedPshData = kMaxTlsPlain - kFrameHeaderSize;
 constexpr size_t kTransportRxBufSize = 32 * 1024;
 constexpr int kHandshakeTimeoutMs = 10000;
@@ -150,7 +152,6 @@ public:
     virtual ~TransportIo() = default;
 
     virtual ssize_t read_some(uint8_t* buf, size_t cap) = 0;
-    bool read_exact(uint8_t* buf, size_t len);
     bool read_exact_deadline(uint8_t* buf, size_t len,
                              std::chrono::steady_clock::time_point deadline);
 
@@ -159,11 +160,13 @@ public:
     virtual void clear_read_timeout() = 0;
     virtual void set_read_timeout_ms(int timeout_ms) = 0;
 
-    bool read_frame_header(FrameHeader& hdr);
     bool send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, size_t len);
     bool send_psh_data(uint32_t sid, const uint8_t* data, size_t len);
 
 protected:
+    // Only the TLS carrier can split a contiguous batch at exactly 16 KiB.
+    explicit TransportIo(bool batch_psh = false) : batch_psh_(batch_psh) {}
+
     // Invoked with `write_mutex_` held and `len > 0`.
     virtual bool write_locked(const uint8_t* data, size_t len) = 0;
 
@@ -181,10 +184,29 @@ protected:
                (kSessionIdleTimeoutMs / 1000);
     }
 
+    void reserve_tx(size_t needed) {
+        // No previous frame survives a write. Grow to the aligned request
+        // without doubling a three-record buffer to six records.
+        if (needed > tx_scratch_.capacity()) tx_scratch_ = AlignedRawBuf(needed);
+    }
+
     std::mutex write_mutex_;
-    std::vector<uint8_t> tx_scratch_;
+    const bool batch_psh_;
+    AlignedRawBuf tx_scratch_;
     std::atomic<int64_t> last_io_sec_{steady_now_sec()};
     std::atomic<bool> steady_idle_mode_{false};
+};
+
+// Single reader. Payload views remain valid until the next read.
+class FrameReader {
+public:
+    bool next(TransportIo& transport, FrameHeader& header, const uint8_t*& payload);
+
+private:
+    bool fill(TransportIo& transport, size_t needed);
+    AlignedRawBuf bytes_{kMaxTlsPlain};
+    size_t head_{0};
+    size_t tail_{0};
 };
 
 // Emits a client packet sliced/padded into records according to `sizes`.

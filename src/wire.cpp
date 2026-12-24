@@ -623,16 +623,6 @@ bool PaddingSchemeCell::update(const uint8_t* data, size_t len) {
     return true;
 }
 
-bool TransportIo::read_exact(uint8_t* buf, size_t len) {
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = read_some(buf + done, len - done);
-        if (n <= 0) return false;
-        done += static_cast<size_t>(n);
-    }
-    return true;
-}
-
 bool TransportIo::read_exact_deadline(uint8_t* buf, size_t len,
                                       std::chrono::steady_clock::time_point deadline) {
     size_t done = 0;
@@ -658,13 +648,37 @@ bool TransportIo::write_all(const uint8_t* data, size_t len) {
     return ok;
 }
 
-bool TransportIo::read_frame_header(FrameHeader& hdr) {
-    uint8_t raw[kFrameHeaderSize];
-    if (!read_exact(raw, sizeof raw)) return false;
+bool FrameReader::fill(TransportIo& transport, size_t needed) {
+    if (tail_ - head_ >= needed) return true;
+    if (bytes_.capacity() - head_ < needed) {
+        // Only an incomplete frame remains. Never grow for a consumed prefix.
+        tail_ -= head_;
+        if (head_ && tail_) std::memmove(bytes_.data(), bytes_.data() + head_, tail_);
+        head_ = 0;
+        if (needed > bytes_.capacity()) {
+            bytes_.ensure_capacity(kFrameHeaderSize + kMaxFrameData, tail_);
+        }
+    }
+    while (tail_ - head_ < needed) {
+        ssize_t n = transport.read_some(bytes_.data() + tail_, bytes_.capacity() - tail_);
+        if (n <= 0) return false;
+        tail_ += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool FrameReader::next(TransportIo& transport, FrameHeader& hdr, const uint8_t*& payload) {
+    if (head_ == tail_) head_ = tail_ = 0;
+    if (!fill(transport, kFrameHeaderSize)) return false;
+    const uint8_t* raw = bytes_.data() + head_;
     hdr.command = raw[0];
     hdr.stream_id = (uint32_t(raw[1]) << 24) | (uint32_t(raw[2]) << 16) |
                     (uint32_t(raw[3]) << 8) | uint32_t(raw[4]);
     hdr.length = static_cast<uint16_t>((uint16_t(raw[5]) << 8) | uint16_t(raw[6]));
+    const size_t total = kFrameHeaderSize + hdr.length;
+    if (!fill(transport, total)) return false;
+    payload = bytes_.data() + head_ + kFrameHeaderSize;
+    head_ += total;
     return true;
 }
 
@@ -678,9 +692,7 @@ bool TransportIo::send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, siz
         return ok;
     }
     const size_t total = kFrameHeaderSize + len;
-    if (tx_scratch_.size() < total) {
-        tx_scratch_.resize(total);
-    }
+    reserve_tx(total);
     std::memcpy(tx_scratch_.data(), hdr.data(), kFrameHeaderSize);
     if (data != nullptr) {
         std::memcpy(tx_scratch_.data() + kFrameHeaderSize, data, len);
@@ -695,20 +707,24 @@ bool TransportIo::send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, siz
 bool TransportIo::send_psh_data(uint32_t sid, const uint8_t* data, size_t len) {
     if (len == 0) return true;
     std::lock_guard<std::mutex> lock(write_mutex_);
-    if (tx_scratch_.size() < kMaxTlsPlain) {
-        tx_scratch_.resize(kMaxTlsPlain);
-    }
-    size_t offset = 0;
-    while (offset < len) {
-        const size_t chunk = std::min<size_t>(kMaxCoalescedPshData, len - offset);
-        auto hdr = encode_frame_header(CmdPsh, sid, static_cast<uint16_t>(chunk));
-        std::memcpy(tx_scratch_.data(), hdr.data(), kFrameHeaderSize);
-        std::memcpy(tx_scratch_.data() + kFrameHeaderSize, data + offset, chunk);
-        if (!write_locked(tx_scratch_.data(), kFrameHeaderSize + chunk)) {
-            return false;
+    // Never wait for more data or combine different callers. Each full
+    // frame occupies one complete BoringSSL plaintext record.
+    const size_t limit = batch_psh_ ? kMaxBatchRecords : 1;
+    const size_t records = std::min(limit, 1 + (len - 1) / kMaxCoalescedPshData);
+    reserve_tx(records * kMaxTlsPlain);
+    while (len) {
+        size_t used = 0;
+        for (size_t i = 0; i < records && len; ++i) {
+            const size_t chunk = std::min(kMaxCoalescedPshData, len);
+            auto hdr = encode_frame_header(CmdPsh, sid, static_cast<uint16_t>(chunk));
+            std::memcpy(tx_scratch_.data() + used, hdr.data(), kFrameHeaderSize);
+            std::memcpy(tx_scratch_.data() + used + kFrameHeaderSize, data, chunk);
+            used += kFrameHeaderSize + chunk;
+            data += chunk;
+            len -= chunk;
         }
+        if (!write_locked(tx_scratch_.data(), used)) return false;
         note_io_activity();
-        offset += chunk;
     }
     return true;
 }
@@ -858,7 +874,7 @@ void PlainTcpTransport::set_read_timeout_ms(int timeout_ms) {
 // ----------------------------------------------------------- TlsTransport ---
 
 TlsTransport::TlsTransport(int fd, SSL* ssl, BIO* rbio, BIO* wbio, SSL_CTX* owned_ctx)
-    : fd_(fd), ssl_(ssl), rbio_(rbio), wbio_(wbio), owned_ctx_(owned_ctx) {}
+    : TransportIo(true), fd_(fd), ssl_(ssl), rbio_(rbio), wbio_(wbio), owned_ctx_(owned_ctx) {}
 
 TlsTransport::~TlsTransport() {
     close();
@@ -1119,7 +1135,7 @@ bool TlsTransport::write_locked(const uint8_t* data, size_t len) {
 
     size_t offset = 0;
     while (offset < len) {
-        size_t chunk = std::min<size_t>(kMaxTlsPlain, len - offset);
+        size_t chunk = std::min<size_t>(kMaxBatchRecords * kMaxTlsPlain, len - offset);
         size_t sealed_len = 0;
         {
             std::lock_guard<std::mutex> slock(ssl_mutex_);

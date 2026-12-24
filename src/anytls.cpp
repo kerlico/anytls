@@ -59,16 +59,16 @@ public:
     size_t free_space() const { return max_cap_ - size_; }
 
     uint8_t byte_at(size_t offset) const {
-        return buf_[(head_ + offset) % buf_.size()];
+        return buf_[(head_ + offset) % buf_.capacity()];
     }
 
     size_t push_up_to(const uint8_t* data, size_t len) {
         size_t take = std::min(len, max_cap_ - size_);
         if (take == 0) return 0;
-        if (size_ + take > buf_.size()) {
+        if (size_ + take > buf_.capacity()) {
             grow(size_ + take);
         }
-        const size_t cap = buf_.size();
+        const size_t cap = buf_.capacity();
         const size_t tail = (head_ + size_) % cap;
         const size_t first = std::min(take, cap - tail);
         std::memcpy(buf_.data() + tail, data, first);
@@ -81,7 +81,7 @@ public:
 
     size_t pop(uint8_t* dst, size_t capacity) {
         if (size_ == 0 || capacity == 0) return 0;
-        const size_t cap = buf_.size();
+        const size_t cap = buf_.capacity();
         const size_t take = std::min(capacity, size_);
         const size_t first = std::min(take, cap - head_);
         std::memcpy(dst, buf_.data() + head_, first);
@@ -97,25 +97,25 @@ public:
             size_ = 0;
             head_ = 0;
         } else {
-            head_ = (head_ + n) % buf_.size();
+            head_ = (head_ + n) % buf_.capacity();
             size_ -= n;
         }
     }
 
     void clear_and_release() {
-        std::vector<uint8_t>().swap(buf_);
+        buf_.release();
         head_ = 0;
         size_ = 0;
     }
 
 private:
     void grow(size_t min_cap) {
-        const size_t old_cap = buf_.size();
+        const size_t old_cap = buf_.capacity();
         size_t new_cap = (old_cap == 0) ? 4096 : old_cap;
         while (new_cap < min_cap && new_cap < max_cap_) {
             new_cap = std::min(max_cap_, new_cap * 2);
         }
-        std::vector<uint8_t> next(new_cap);
+        AlignedRawBuf next(new_cap);
         if (size_ > 0) {
             const size_t first = std::min(size_, old_cap - head_);
             std::memcpy(next.data(), buf_.data() + head_, first);
@@ -128,7 +128,7 @@ private:
     }
 
     size_t max_cap_;
-    std::vector<uint8_t> buf_;
+    AlignedRawBuf buf_;
     size_t head_{0};
     size_t size_{0};
 };
@@ -626,21 +626,10 @@ private:
 };
 
 void run_client_reader_loop(const std::shared_ptr<PooledClientSession>& session) {
-    std::vector<uint8_t> frame_buf;
-    for (;;) {
-        FrameHeader hdr;
-        if (!session->transport->read_frame_header(hdr)) {
-            break;
-        }
-        if (hdr.length > 0) {
-            if (frame_buf.size() < hdr.length) {
-                frame_buf.resize(hdr.length);
-            }
-            if (!session->transport->read_exact(frame_buf.data(), hdr.length)) {
-                break;
-            }
-        }
-
+    FrameReader reader;
+    FrameHeader hdr;
+    const uint8_t* payload;
+    while (reader.next(*session->transport, hdr, payload)) {
         switch (hdr.command) {
             case CmdWaste:
                 break;
@@ -676,7 +665,7 @@ void run_client_reader_loop(const std::shared_ptr<PooledClientSession>& session)
                             stream->remote_fin = true;
                             stream->rx_ring.clear_and_release();
                         } else {
-                            stream->rx_ring.push_up_to(frame_buf.data(), hdr.length);
+                            stream->rx_ring.push_up_to(payload, hdr.length);
                         }
                     }
                 }
@@ -725,7 +714,7 @@ void run_client_reader_loop(const std::shared_ptr<PooledClientSession>& session)
 
             case CmdUpdatePaddingScheme: {
                 if (hdr.length > 0) {
-                    session->scheme_cell->update(frame_buf.data(), hdr.length);
+                    session->scheme_cell->update(payload, hdr.length);
                 }
                 break;
             }
@@ -769,7 +758,7 @@ void run_client_reader_loop(const std::shared_ptr<PooledClientSession>& session)
 
             case CmdServerSettings: {
                 if (hdr.length > 0) {
-                    auto kv = parse_string_map(frame_buf.data(), hdr.length);
+                    auto kv = parse_string_map(payload, hdr.length);
                     if (auto it = kv.find("v"); it != kv.end()) {
                         if (auto v = parse_go_int(it->second); v.has_value() && *v > 0) {
                             session->peer_version.store(
@@ -1555,21 +1544,10 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
         }
     };
 
-    std::vector<uint8_t> frame_buf;
-    for (;;) {
-        FrameHeader frame;
-        if (!transport->read_frame_header(frame)) {
-            break;
-        }
-        if (frame.length > 0) {
-            if (frame_buf.size() < frame.length) {
-                frame_buf.resize(frame.length);
-            }
-            if (!transport->read_exact(frame_buf.data(), frame.length)) {
-                break;
-            }
-        }
-
+    FrameReader reader;
+    FrameHeader frame;
+    const uint8_t* payload;
+    while (reader.next(*transport, frame, payload)) {
         switch (frame.command) {
             case CmdWaste:
                 continue;
@@ -1591,7 +1569,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
 
             case CmdSettings: {
                 settings_seen = true;
-                auto kv = parse_string_map(frame_buf.data(), frame.length);
+                auto kv = parse_string_map(payload, frame.length);
                 if (auto md5_it = kv.find("padding-md5"); md5_it != kv.end()) {
                     if (is_hex_md5(md5_it->second) &&
                         to_lower_ascii(md5_it->second) != kDefaultPaddingMd5) {
@@ -1644,7 +1622,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                     if (it == table->streams.end()) continue;
                     entry = it->second;
                 }
-                feed_stream_bytes(entry, frame_buf.data(), frame.length);
+                feed_stream_bytes(entry, payload, frame.length);
                 continue;
             }
 
