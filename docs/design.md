@@ -88,7 +88,7 @@ stateDiagram-v2
     Session --> [*] : carrier closes
 ```
 
-On shutdown, a stop pipe wakes the accept thread even on platforms where a listening socket rejects `shutdown`. Both descriptors in the poll set stay open until the thread joins. Only then does the inbound interrupt active handshakes and sessions and wait for workers to finish under the connection mutex.
+On shutdown, the SDK `StopPipe` wakes the accept thread even on platforms where a listening socket rejects `shutdown`. Both descriptors in the poll set stay open until the thread joins. Only then does the inbound interrupt active handshakes and sessions and wait for workers to finish under the connection mutex.
 
 ## 6. Data plane
 

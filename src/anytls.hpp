@@ -10,6 +10,7 @@
 ///   UDP:     sing udp-over-tcp v2 ("sp.v2.udp-over-tcp.arpa") and v1
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/outbound/outbound.hpp"
 
@@ -85,7 +86,7 @@ public:
     bool remove_user(const std::string& email);
 
 private:
-    bool prepare_listener(const std::string& address, uint16_t port);
+    bool open_listener(const std::string& address, uint16_t port);
     void serve();
     void handle_connection(int fd);
     void handle_tls_connection(int fd);
@@ -110,7 +111,7 @@ private:
     std::optional<ShadowTlsServerConfig> shadow_config_;
     std::vector<std::string> shadow_passwords_;
     int listen_fd_{-1};
-    int stop_pipe_[2]{-1, -1};
+    StopPipe stop_pipe_;
     std::thread accept_thread_;
     std::atomic<bool> stopping_{false};
 
