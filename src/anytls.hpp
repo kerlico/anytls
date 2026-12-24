@@ -10,6 +10,7 @@
 ///   UDP:     sing udp-over-tcp v2 ("sp.v2.udp-over-tcp.arpa") and v1
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/outbound/outbound.hpp"
 
@@ -84,7 +85,13 @@ public:
     bool add_user(const AnyTlsAccount& account);
     bool remove_user(const std::string& email);
 
+    // Install before listen, when no workers can observe a partial update.
+    void set_thread_start_hook_for_test(std::function<void()> hook) {
+        before_start_ = std::move(hook);
+    }
+
 private:
+    bool start_listener(const std::string& address, uint16_t port);
     void serve();
     void handle_connection(int fd);
     void handle_tls_connection(int fd);
@@ -97,10 +104,9 @@ private:
     void session_loop(std::shared_ptr<anytls_internal::TransportIo> transport,
                       std::shared_ptr<const std::string> account,
                       const std::array<uint8_t, 32>& user_hash);
-    void track_connection(int fd);
+    template <typename Fn>
+    bool start_worker(int fd, Fn&& task);
     void untrack_connection(int fd);
-    bool track_worker();
-    void untrack_worker();
 
     std::string tag_;
     Outbound& outbound_;
@@ -109,7 +115,9 @@ private:
     std::optional<ShadowTlsServerConfig> shadow_config_;
     std::vector<std::string> shadow_passwords_;
     int listen_fd_{-1};
+    StopPipe stop_pipe_;
     std::thread accept_thread_;
+    std::function<void()> before_start_;
     std::atomic<bool> stopping_{false};
 
     std::mutex conn_mutex_;

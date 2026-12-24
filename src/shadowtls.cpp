@@ -161,6 +161,16 @@ bool sni_matches_allowlist(const std::optional<std::string>& sni,
     return false;
 }
 
+// A failed relay launch leaves both sockets with the handshake caller.
+template <typename Fn>
+std::thread try_start_relay(Fn&& task) noexcept {
+    try {
+        return std::thread(std::forward<Fn>(task));
+    } catch (...) {
+        return {};
+    }
+}
+
 // Transparent TCP relay supporting half-close (SHUT_WR) in both directions.
 void run_fallback_relay(int client_fd, int target_fd, const uint8_t* prefix_to_target = nullptr,
                         size_t prefix_len = 0, const uint8_t* prefix_to_client = nullptr,
@@ -179,7 +189,7 @@ void run_fallback_relay(int client_fd, int target_fd, const uint8_t* prefix_to_t
         }
     }
 
-    std::thread down([client_fd, target_fd]() {
+    auto down = try_start_relay([client_fd, target_fd]() {
         uint8_t buf[32 * 1024];
         for (;;) {
             ssize_t n = fd_read_some(target_fd, buf, sizeof buf);
@@ -188,6 +198,7 @@ void run_fallback_relay(int client_fd, int target_fd, const uint8_t* prefix_to_t
         }
         ::shutdown(client_fd, SHUT_WR);
     });
+    if (!down.joinable()) return;
 
     uint8_t buf[32 * 1024];
     for (;;) {
@@ -1857,7 +1868,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         // Relay remaining TLS 1.2 handshake records until both directions complete CCS + Finished.
         std::atomic<bool> down_fallback{false};
         std::vector<uint8_t> down_extra;
-        std::thread down([&]() {
+        auto down = try_start_relay([&]() {
             bool ccs = false;
             for (;;) {
                 std::vector<uint8_t> frame;
@@ -1882,6 +1893,10 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                 }
             }
         });
+        if (!down.joinable()) {
+            close_both(client_fd, target_fd);
+            return nullptr;
+        }
 
         bool up_ccs = false;
         bool up_ok = true;
@@ -2044,7 +2059,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
 
         std::atomic<bool> stop_down{false};
         std::atomic<bool> authenticated{false};
-        std::thread down([&]() {
+        auto down = try_start_relay([&]() {
             uint8_t buf[16 * 1024];
             while (!stop_down.load(std::memory_order_acquire)) {
                 if (std::chrono::steady_clock::now() >= deadline) break;
@@ -2068,6 +2083,10 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                 }
             }
         });
+        if (!down.joinable()) {
+            close_both(client_fd, target_fd);
+            return nullptr;
+        }
 
         std::vector<uint8_t> first_anytls;
         std::vector<uint8_t> fallback_pending;
@@ -2299,7 +2318,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         std::mutex client_tx_mutex;
         std::atomic<bool> switched{false};
 
-        std::thread down([&]() {
+        auto down = try_start_relay([&]() {
             std::vector<uint8_t> frame;
             for (;;) {
                 if (read_tls_record_deadline(target_fd, frame, deadline) != RecordReadResult::Ok) {
@@ -2334,6 +2353,10 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                 }
             }
         });
+        if (!down.joinable()) {
+            close_both(client_fd, target_fd);
+            return nullptr;
+        }
 
         std::optional<HmacSha1> active_read_mac;
         std::vector<uint8_t> first_anytls;

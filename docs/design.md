@@ -88,9 +88,30 @@ stateDiagram-v2
     Session --> [*] : carrier closes
 ```
 
+A listener that cannot start its accept thread releases its socket, stop pipe and TLS or ShadowTLS state before reporting failure. The same node can retry. The inbound publishes a worker count only after the launch succeeds, under the mutex that workers take to retire. A failed connection launch closes the accepted socket. A failed substream launch retires only that TCP stream or UoT target, leaving sibling streams usable. A failed UoT target can be recreated on the next datagram.
+
+On shutdown, the SDK `StopPipe` wakes the accept thread even on platforms where a listening socket rejects `shutdown`. Both descriptors in the poll set stay open until the thread joins. Only then does the inbound interrupt active handshakes and sessions and wait for workers to finish under the connection mutex.
+
 ## 6. Data plane
 
-One carrier connection multiplexes many streams; per-stream frames are decoded from the shared carrier buffer and handed to `kerlico-outbound` one `Handoff` per stream. `cmdWaste` padding is discarded without allocation. The landing dialer multiplexes its streams over one carrier per endpoint and honors ordered failover.
+```mermaid
+flowchart LR
+    C["TLS or ShadowTLS carrier"] --> R["One FrameReader per session"]
+    R --> V["Complete frame view"]
+    V --> S["Control handler or stream lookup"]
+    S --> Q["Bounded stream queue"]
+    Q --> A["Outbound or landing consumer"]
+    A --> W["Serialized session writer"]
+    W --> P["Negotiated padding or PSH framing"]
+    P --> T["TLS up to four records per write"]
+    P --> H["ShadowTLS per-frame writes"]
+```
+
+Both inbound and pooled landing sessions read complete frames through the same `FrameReader`. Its 16 KiB initial buffer accepts several frames or one full TLS plaintext record. Only an incomplete frame moves when the remaining tail cannot fit it. A larger frame grows the buffer once to fit 7 + 65,535 bytes, rounded to 64-byte alignment. The payload view expires at the next read. Consumers finish parsing it synchronously or copy into their own queue before then.
+
+TCP queues grow in powers of two from 4 KiB to a 4 MiB per-stream cap using uninitialized aligned storage. Only committed bytes are readable. Overflow retires just that stream, so a slow reader cannot stall other streams. An orderly `CmdFin` leaves unread bytes available to drain. The single session reader and the stream writers share the TLS state lock only during BoringSSL operations. Blocking socket I/O runs outside that lock.
+
+After negotiated padding, a PSH write splits payloads at 16,377 bytes so each full frame including the 7-byte header fills one 16 KiB record. With BoringSSL, the writer submits up to four such frames together, including any short final frame. It never waits for future writes or gathers data from another stream. ShadowTLS retains per-frame writes because outer proofs or tags affect the available record space. Control frames and padded packets retain their own boundaries.
 
 ## 7. Configuration
 
@@ -131,8 +152,8 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback |
+| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback, 5. listener teardown with incomplete handshakes and injected launch failures for listeners, connections, TCP streams and UoT targets, 6. split and coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close |
 
 ## 10. Performance
 
-AnyTLS is carrier-bound: the TLS carrier is BoringSSL, the frame codec is allocation-light, and the relay is the SDK data plane. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared techniques; no AnyTLS-specific baseline is published yet.
+With eight full PSH frames and a one-byte tail, the simulated TLS carrier receives three writes and the unbatched carrier receives nine. A single simulated carrier read supplies 128 adjacent empty control frames. These are transport call counts, not network throughput measurements. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for shared techniques and benchmarking guidance.

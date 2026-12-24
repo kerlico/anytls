@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -914,6 +915,124 @@ void test_apply_v3_xor_alignments_and_lengths() {
     }
 }
 
+void test_frame_batches_and_views() {
+    using namespace anytls_internal;
+    class Carrier final : public TransportIo {
+    public:
+        explicit Carrier(bool batch) : TransportIo(batch) {}
+        std::vector<uint8_t> wire;
+        std::vector<size_t> writes;
+        size_t offset{0};
+        size_t read_limit{kMaxTlsPlain};
+        size_t reads{0};
+        size_t scratch_capacity() const { return tx_scratch_.capacity(); }
+
+        ssize_t read_some(uint8_t* out, size_t cap) override {
+            // At most one maximum frame, rounded to the SDK alignment.
+            assert(cap && cap <= ((kMaxFrameData + kFrameHeaderSize + 63) & ~size_t(63)));
+            size_t n = std::min({cap, read_limit, wire.size() - offset});
+            if (n == 0) return 0;
+            ++reads;
+            std::memcpy(out, wire.data() + offset, n);
+            offset += n;
+            return static_cast<ssize_t>(n);
+        }
+        void close() override {}
+        void clear_read_timeout() override {}
+        void set_read_timeout_ms(int) override {}
+
+    private:
+        bool write_locked(const uint8_t* data, size_t len) override {
+            writes.push_back(len);
+            wire.insert(wire.end(), data, data + len);
+            return true;
+        }
+    };
+
+    // Both paths emit the same bytes, including the short final frame.
+    auto block = make_pattern(8 * kMaxCoalescedPshData + 1, 0x9b);
+    Carrier growth(true);
+    for (size_t records : {3, 4}) {
+        assert(growth.send_psh_data(17, block.data(), records * kMaxCoalescedPshData));
+        assert(growth.scratch_capacity() == records * kMaxTlsPlain);
+    }
+    assert(growth.send_frame(CmdWaste, 0, nullptr, kMaxFrameData));
+    assert(growth.scratch_capacity() == 65536 + 64);
+
+    Carrier single(false), batch(true);
+    assert(single.send_psh_data(17, block.data(), block.size()));
+    assert(batch.send_psh_data(17, block.data(), block.size()));
+    assert(single.wire == batch.wire);
+    assert(single.writes.size() == 9);
+    assert((batch.writes == std::vector<size_t>{65536, 65536, 8}));
+    FrameReader reader;
+    FrameHeader hdr;
+    const uint8_t* data;
+    size_t consumed = 0;
+    while (reader.next(batch, hdr, data)) {
+        assert(hdr.command == CmdPsh && hdr.stream_id == 17);
+        assert(hdr.length == std::min(kMaxCoalescedPshData, block.size() - consumed));
+        assert(!std::memcmp(block.data() + consumed, data, hdr.length));
+        consumed += hdr.length;
+    }
+    assert(consumed == block.size() && batch.reads == 9);
+
+    // Split headers, coalesced controls, a maximum payload spanning refills,
+    // then an incomplete final frame that must never reach the consumer.
+    for (size_t limit : {size_t(1), size_t(13), kMaxTlsPlain}) {
+        Carrier c(false);
+        c.read_limit = limit;
+        for (uint32_t i = 0; i < 128; ++i) append_frame(c.wire, CmdHeartRequest, i, nullptr, 0);
+        append_frame(c.wire, CmdPsh, 0xaabbccdd, block.data(), kMaxFrameData);
+        append_frame(c.wire, CmdFin, 12, nullptr, 0);
+        append_frame(c.wire, CmdPsh, 4, block.data(), 100);
+        c.wire.pop_back();
+        FrameReader frames;
+        for (uint32_t i = 0; i < 128; ++i) {
+            assert(frames.next(c, hdr, data));
+            assert(hdr.command == CmdHeartRequest && hdr.stream_id == i && hdr.length == 0);
+        }
+        if (limit == kMaxTlsPlain) assert(c.reads == 1);
+        assert(frames.next(c, hdr, data));
+        assert(hdr.stream_id == 0xaabbccdd && hdr.length == kMaxFrameData);
+        assert(!std::memcmp(data, block.data(), hdr.length));
+        assert(frames.next(c, hdr, data) && hdr.command == CmdFin && hdr.stream_id == 12);
+        assert(!frames.next(c, hdr, data));
+    }
+}
+
+void test_pooled_tail_and_sibling(uint16_t tls_port, uint16_t echo_port) {
+    using namespace anytls_internal;
+    uint16_t source_port = free_port();
+    int listener = bind_tcp_listener("127.0.0.1", source_port);
+    assert(listener >= 0);
+    AnyTlsLandingConfig cfg;
+    cfg.address = "127.0.0.1";
+    cfg.port = tls_port;
+    cfg.password = "secret";
+    cfg.insecure = true;
+    auto dial = make_anytls_landing(cfg);
+    auto slow = dial({cfg.address, source_port, Transport::Tcp});
+    auto fast = dial({cfg.address, echo_port, Transport::Tcp});
+    assert(slow && fast);
+    int source = ::accept(listener, nullptr, nullptr);
+    assert(source >= 0);
+    ::close(listener);
+
+    // Leave a burst unread across a native half-close. A sibling must still
+    // make progress, and the FIN must not discard the queued tail.
+    auto tail = make_pattern(256 * 1024 + 31, 0x72);
+    assert(fd_write_all(source, tail.data(), tail.size()));
+    assert(::shutdown(source, SHUT_WR) == 0);
+    auto ping = make_pattern(23, 0x81);
+    stream_write_all(*fast, ping.data(), ping.size());
+    assert(stream_read_exact(*fast, ping.size()) == ping);
+    assert(stream_read_exact(*slow, tail.size()) == tail);
+    uint8_t byte;
+    assert(slow->read(&byte, 1) == 0);
+    ::close(source);
+}
+
 void test_coalesced_frames_and_ring_backpressure(uint16_t tls_port, uint16_t echo_port) {
     // 1. Verify server `send_psh_data` chunks large payloads to <= 16377 (`kMaxTlsPlain - 7`)
     //    bytes so each CmdPsh frame fits cleanly inside a single 16 KiB TLS record.
@@ -939,8 +1058,7 @@ void test_coalesced_frames_and_ring_backpressure(uint16_t tls_port, uint16_t ech
         assert(collected == payload);
     }
 
-    // 2. Exercise `BoundedByteRing` > 1 MiB (`kStreamRxLimit`) backpressure, growth, and
-    //    wraparound with prime-sized reads across a 1.5 MiB full-duplex stream.
+    // 2. Exercise ring growth and wraparound with prime-sized reads on a 1.5 MiB stream.
     {
         AnyTlsLandingConfig cfg;
         cfg.address = "127.0.0.1";
@@ -951,7 +1069,7 @@ void test_coalesced_frames_and_ring_backpressure(uint16_t tls_port, uint16_t ech
         auto stream = land(Destination{"127.0.0.1", echo_port, Transport::Tcp});
         assert(stream != nullptr);
 
-        const size_t total_len = 1536 * 1024;  // 1.5 MiB > kStreamRxLimit (1 MiB)
+        const size_t total_len = 1536 * 1024;  // Below the 4 MiB per-stream cap.
         auto big = make_pattern(total_len, 0x9D);
         std::vector<uint8_t> received;
         received.reserve(total_len);
@@ -966,8 +1084,7 @@ void test_coalesced_frames_and_ring_backpressure(uint16_t tls_port, uint16_t ech
             }
         });
 
-        // Delay slightly so rx ring buffers fill and hit `kStreamRxLimit` backpressure,
-        // then drain using prime-sized buffers to exercise wraparound reads.
+        // Let the receive queue build up, then drain with prime-sized buffers.
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         std::vector<uint8_t> rbuf(7919);
         while (received.size() < total_len) {
@@ -1661,6 +1778,100 @@ void test_p0_p1_regressions(uint16_t tls_port, uint16_t echo_port, const std::st
     }
 }
 
+void test_launch_rollback(const std::string& cert, const std::string& key, uint16_t echo_port) {
+    Outbound out;
+    Stats stats;
+    std::atomic<bool> fail{false};
+    AnyTlsInbound node("rollback", out, stats);
+    node.set_thread_start_hook_for_test([&] {
+        if (fail.exchange(false)) {
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        }
+    });
+    assert(node.add_user({"alice@example", "secret"}));
+    const auto port = free_port();
+    ShadowTlsServerConfig shadow;
+    shadow.version = 1;
+    shadow.handshake_host = "127.0.0.1";
+    shadow.handshake_port = echo_port;
+    fail = true;
+    assert(!node.listen_shadowtls("127.0.0.1", port, shadow) && !fail.load());
+    fail = true;
+    assert(!node.listen("127.0.0.1", port, cert, key) && !fail.load());
+    assert(node.listen("127.0.0.1", port, cert, key));
+
+    // The accept loop owns the socket until the connection worker starts.
+    fail = true;
+    int fd = anytls_internal::dial_tcp_host("127.0.0.1", port, nullptr);
+    assert(fd >= 0);
+    anytls_internal::set_socket_timeouts(fd, 3000);
+    uint8_t byte;
+    assert(::recv(fd, &byte, 1, 0) == 0 && !fail.load());
+    ::close(fd);
+
+    AnyTlsLandingConfig cfg;
+    cfg.address = "127.0.0.1";
+    cfg.port = port;
+    cfg.password = "secret";
+    cfg.ca_pem = cert;
+    cfg.server_name = "localhost";
+    auto dial = make_anytls_landing(cfg);
+    Destination target{cfg.address, echo_port, Transport::Tcp};
+    auto sibling = dial(target);
+    assert(sibling);
+    fail = true;
+    assert(!dial(target) && !fail.load());
+    auto ping = make_pattern(27, 0x55);
+    stream_write_all(*sibling, ping.data(), ping.size());
+    assert(stream_read_exact(*sibling, ping.size()) == ping);
+
+    // Retrying the same datagram destination must launch a new target worker.
+    int sink = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(sink >= 0);
+    anytls_internal::set_socket_timeouts(sink, 3000);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(address);
+    assert(::bind(sink, reinterpret_cast<sockaddr*>(&address), len) == 0);
+    assert(::getsockname(sink, reinterpret_cast<sockaddr*>(&address), &len) == 0);
+    auto udp = dial({cfg.address, ntohs(address.sin_port), Transport::Udp});
+    assert(udp);
+    fail = true;
+    assert(udp->write(ping.data(), ping.size()) == ping.size());
+    for (int i = 0; i < 1000 && fail.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(!fail.load());
+    ping[0] ^= 0xff;
+    assert(udp->write(ping.data(), ping.size()) == ping.size());
+    std::vector<uint8_t> packet(ping.size());
+    assert(::recv(sink, packet.data(), packet.size(), 0) == static_cast<ssize_t>(ping.size()));
+    assert(packet == ping);
+    ::close(sink);
+}
+
+// Keep incomplete handshakes alive across stop. The listener must join before
+// its descriptor can be recycled and no late worker may miss shutdown.
+void test_listener_stop(const std::string& cert, const std::string& key) {
+    Outbound out;
+    Stats stats;
+    for (int round = 0; round < 12; ++round) {
+        uint16_t port = free_port();
+        std::vector<int> peers;
+        {
+            AnyTlsInbound node("stop", out, stats);
+            assert(node.listen("127.0.0.1", port, cert, key));
+            for (int i = 0; i < round % 5; ++i) {
+                int fd = anytls_internal::dial_tcp_host("127.0.0.1", port, nullptr);
+                assert(fd >= 0);
+                peers.push_back(fd);
+            }
+        }
+        for (int fd : peers) ::close(fd);
+    }
+}
+
 int main() {
     uint16_t echo_port = start_echo();
     uint16_t tls_port = free_port();
@@ -1668,6 +1879,9 @@ int main() {
     std::string cert = load_test_artifact("test-cert.crt");
     std::string key = load_test_artifact("test-cert.key");
     assert(!cert.empty() && !key.empty());
+
+    test_listener_stop(cert, key);
+    test_launch_rollback(cert, key, echo_port);
 
     Stats stats;
     Outbound outbound;
@@ -1709,6 +1923,8 @@ int main() {
 
     // 64-bit word-at-a-time ShadowTLS v3 XOR across all alignments/lengths + ring backpressure.
     test_apply_v3_xor_alignments_and_lengths();
+    test_frame_batches_and_views();
+    test_pooled_tail_and_sibling(tls_port, echo_port);
     test_coalesced_frames_and_ring_backpressure(tls_port, echo_port);
 
     // P0 + P1 regression tests (HOL isolation, deferred CmdSynAck, pooling, >65535 padding, ShadowTLS HRR/downgrade/rec_len).
