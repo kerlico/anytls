@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1777,6 +1778,79 @@ void test_p0_p1_regressions(uint16_t tls_port, uint16_t echo_port, const std::st
     }
 }
 
+void test_launch_rollback(const std::string& cert, const std::string& key, uint16_t echo_port) {
+    Outbound out;
+    Stats stats;
+    std::atomic<bool> fail{false};
+    AnyTlsInbound node("rollback", out, stats);
+    node.set_thread_start_hook_for_test([&] {
+        if (fail.exchange(false)) {
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        }
+    });
+    assert(node.add_user({"alice@example", "secret"}));
+    const auto port = free_port();
+    ShadowTlsServerConfig shadow;
+    shadow.version = 1;
+    shadow.handshake_host = "127.0.0.1";
+    shadow.handshake_port = echo_port;
+    fail = true;
+    assert(!node.listen_shadowtls("127.0.0.1", port, shadow) && !fail.load());
+    fail = true;
+    assert(!node.listen("127.0.0.1", port, cert, key) && !fail.load());
+    assert(node.listen("127.0.0.1", port, cert, key));
+
+    // The accept loop owns the socket until the connection worker starts.
+    fail = true;
+    int fd = anytls_internal::dial_tcp_host("127.0.0.1", port, nullptr);
+    assert(fd >= 0);
+    anytls_internal::set_socket_timeouts(fd, 3000);
+    uint8_t byte;
+    assert(::recv(fd, &byte, 1, 0) == 0 && !fail.load());
+    ::close(fd);
+
+    AnyTlsLandingConfig cfg;
+    cfg.address = "127.0.0.1";
+    cfg.port = port;
+    cfg.password = "secret";
+    cfg.ca_pem = cert;
+    cfg.server_name = "localhost";
+    auto dial = make_anytls_landing(cfg);
+    Destination target{cfg.address, echo_port, Transport::Tcp};
+    auto sibling = dial(target);
+    assert(sibling);
+    fail = true;
+    assert(!dial(target) && !fail.load());
+    auto ping = make_pattern(27, 0x55);
+    stream_write_all(*sibling, ping.data(), ping.size());
+    assert(stream_read_exact(*sibling, ping.size()) == ping);
+
+    // Retrying the same datagram destination must launch a new target worker.
+    int sink = ::socket(AF_INET, SOCK_DGRAM, 0);
+    assert(sink >= 0);
+    anytls_internal::set_socket_timeouts(sink, 3000);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(address);
+    assert(::bind(sink, reinterpret_cast<sockaddr*>(&address), len) == 0);
+    assert(::getsockname(sink, reinterpret_cast<sockaddr*>(&address), &len) == 0);
+    auto udp = dial({cfg.address, ntohs(address.sin_port), Transport::Udp});
+    assert(udp);
+    fail = true;
+    assert(udp->write(ping.data(), ping.size()) == ping.size());
+    for (int i = 0; i < 1000 && fail.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(!fail.load());
+    ping[0] ^= 0xff;
+    assert(udp->write(ping.data(), ping.size()) == ping.size());
+    std::vector<uint8_t> packet(ping.size());
+    assert(::recv(sink, packet.data(), packet.size(), 0) == static_cast<ssize_t>(ping.size()));
+    assert(packet == ping);
+    ::close(sink);
+}
+
 // Keep incomplete handshakes alive across stop. The listener must join before
 // its descriptor can be recycled and no late worker may miss shutdown.
 void test_listener_stop(const std::string& cert, const std::string& key) {
@@ -1807,6 +1881,7 @@ int main() {
     assert(!cert.empty() && !key.empty());
 
     test_listener_stop(cert, key);
+    test_launch_rollback(cert, key, echo_port);
 
     Stats stats;
     Outbound outbound;

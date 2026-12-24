@@ -88,6 +88,8 @@ stateDiagram-v2
     Session --> [*] : carrier closes
 ```
 
+A listener that cannot start its accept thread releases its socket, stop pipe and TLS or ShadowTLS state before reporting failure. The same node can retry. The inbound publishes a worker count only after the launch succeeds, under the mutex that workers take to retire. A failed connection launch closes the accepted socket. A failed substream launch retires only that TCP stream or UoT target, leaving sibling streams usable. A failed UoT target can be recreated on the next datagram.
+
 On shutdown, the SDK `StopPipe` wakes the accept thread even on platforms where a listening socket rejects `shutdown`. Both descriptors in the poll set stay open until the thread joins. Only then does the inbound interrupt active handshakes and sessions and wait for workers to finish under the connection mutex.
 
 ## 6. Data plane
@@ -150,7 +152,7 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback, 5. listener teardown with incomplete handshakes, 6. split and coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close |
+| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback, 5. listener teardown with incomplete handshakes and injected launch failures for listeners, connections, TCP streams and UoT targets, 6. split and coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close |
 
 ## 10. Performance
 

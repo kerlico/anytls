@@ -1057,13 +1057,12 @@ bool AnyTlsInbound::listen(const std::string& address, uint16_t port,
         return false;
     }
 
-    if (!open_listener(address, port)) {
+    if (!start_listener(address, port)) {
         SSL_CTX_free(ctx_);
         ctx_ = nullptr;
         return false;
     }
 
-    accept_thread_ = std::thread([this]() { serve(); });
     return true;
 }
 
@@ -1086,39 +1085,43 @@ bool AnyTlsInbound::listen_shadowtls(const std::string& address, uint16_t port,
         return false;
     }
 
-    if (!open_listener(address, port)) return false;
-
     shadow_config_ = shadow;
     shadow_passwords_ = std::move(pws);
-    accept_thread_ = std::thread([this]() { serve(); });
-    return true;
+    if (start_listener(address, port)) return true;
+    shadow_config_.reset();
+    shadow_passwords_.clear();
+    return false;
 }
 
-void AnyTlsInbound::track_connection(int fd) {
+template <typename Fn>
+bool AnyTlsInbound::start_worker(int fd, Fn&& task) {
+    // Publish the count only after successful launch. A fast worker must
+    // reacquire this mutex to retire, even if it exits before spawn returns.
     std::lock_guard<std::mutex> lock(conn_mutex_);
-    active_fds_.insert(fd);
+    if (stopping_.load(std::memory_order_acquire)) return false;
+    try {
+        if (fd >= 0) active_fds_.insert(fd);
+        if (before_start_) before_start_();
+        spawn_detached_worker([this, task = std::forward<Fn>(task)]() mutable {
+            task();
+            std::lock_guard<std::mutex> done(conn_mutex_);
+            if (--active_workers_ == 0) conn_cv_.notify_all();
+        });
+    } catch (...) {
+        if (fd >= 0) active_fds_.erase(fd);
+        return false;
+    }
     ++active_workers_;
+    return true;
 }
 
 void AnyTlsInbound::untrack_connection(int fd) {
+    // Remove before close, independently of when the worker finishes.
     std::lock_guard<std::mutex> lock(conn_mutex_);
     active_fds_.erase(fd);
-    if (--active_workers_ == 0) conn_cv_.notify_all();
 }
 
-bool AnyTlsInbound::track_worker() {
-    std::lock_guard<std::mutex> lock(conn_mutex_);
-    if (stopping_.load(std::memory_order_acquire)) return false;
-    ++active_workers_;
-    return true;
-}
-
-void AnyTlsInbound::untrack_worker() {
-    std::lock_guard<std::mutex> lock(conn_mutex_);
-    if (--active_workers_ == 0) conn_cv_.notify_all();
-}
-
-bool AnyTlsInbound::open_listener(const std::string& address, uint16_t port) {
+bool AnyTlsInbound::start_listener(const std::string& address, uint16_t port) {
     int fd = bind_tcp_listener(address, port);
     if (fd < 0) return false;
     if (!prepare_listener(fd) || !stop_pipe_.open()) {
@@ -1126,6 +1129,15 @@ bool AnyTlsInbound::open_listener(const std::string& address, uint16_t port) {
         return false;
     }
     listen_fd_ = fd;
+    try {
+        if (before_start_) before_start_();
+        accept_thread_ = std::thread([this] { serve(); });
+    } catch (...) {
+        ::close(fd);
+        listen_fd_ = -1;
+        stop_pipe_.reset();
+        return false;
+    }
     return true;
 }
 
@@ -1133,8 +1145,7 @@ void AnyTlsInbound::serve() {
     while (!stopping_.load(std::memory_order_acquire)) {
         int fd = accept_client(listen_fd_, stop_pipe_);
         if (fd < 0) break;
-        track_connection(fd);
-        spawn_detached_worker([this, fd]() { handle_connection(fd); });
+        if (!start_worker(fd, [this, fd] { handle_connection(fd); })) ::close(fd);
     }
 }
 
@@ -1274,7 +1285,6 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
             if (it != entry->uot_legs.end() && !it->second->is_closed()) {
                 leg = it->second;
             } else {
-                if (!track_worker()) return;
                 leg = std::make_shared<AnyTlsUdpLegStream>(
                     entry->id, transport, dst_host, dst_port, entry->uot_is_connect);
                 entry->uot_legs[key] = leg;
@@ -1285,19 +1295,19 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
 
         if (created) {
             Handoff flow{tag_, *account, Destination{dst_host, dst_port, Transport::Udp}, leg};
-            spawn_detached_worker([this, flow = std::move(flow), entry, key, leg]() mutable {
-                struct WorkerGuard {
-                    AnyTlsInbound* self;
-                    ~WorkerGuard() { self->untrack_worker(); }
-                } guard{this};
-                outbound_.dispatch_node(std::move(flow), stats_);
+            auto retire = [entry, key, leg] {
                 leg->close();
                 std::lock_guard<std::mutex> lock(entry->legs_mutex);
                 auto it = entry->uot_legs.find(key);
                 if (it != entry->uot_legs.end() && it->second == leg) {
                     entry->uot_legs.erase(it);
                 }
-            });
+            };
+            auto task = [this, flow = std::move(flow), retire]() mutable {
+                outbound_.dispatch_node(std::move(flow), stats_);
+                retire();
+            };
+            if (!start_worker(-1, std::move(task))) retire();
         }
     };
 
@@ -1387,7 +1397,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 }
 
                 // Regular TCP stream: defer CmdSynAck until Outbound::report_connect(ok).
-                if (!is_current_user(user_hash, account) || !track_worker()) {
+                if (!is_current_user(user_hash, account)) {
                     close_and_retire_stream(entry->id, entry, /*send_fin=*/true);
                     return;
                 }
@@ -1397,7 +1407,6 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 if (parse_len > decoded.consumed) {
                     if (!tcp_stream->try_push(parse_ptr + decoded.consumed,
                                               parse_len - decoded.consumed)) {
-                        untrack_worker();
                         close_and_retire_stream(entry->id, entry, /*send_fin=*/true);
                         return;
                     }
@@ -1411,12 +1420,8 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 Handoff flow{tag_, *account,
                              Destination{decoded.host, decoded.port, Transport::Tcp}, tcp_stream};
                 uint32_t sid = entry->id;
-                spawn_detached_worker([this, flow = std::move(flow), table, transport, entry,
-                                       tcp_stream, sid]() mutable {
-                    struct WorkerGuard {
-                        AnyTlsInbound* self;
-                        ~WorkerGuard() { self->untrack_worker(); }
-                    } guard{this};
+                auto task = [this, flow = std::move(flow), table, transport, entry,
+                             tcp_stream, sid]() mutable {
                     bool ok = outbound_.dispatch_node(std::move(flow), stats_);
                     if (!ok) {
                         tcp_stream->report_connect(false);
@@ -1432,7 +1437,12 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                     if (send_fin) {
                         transport->send_frame(CmdFin, sid, nullptr, 0);
                     }
-                });
+                };
+                if (!start_worker(-1, std::move(task))) {
+                    tcp_stream->report_connect(false);
+                    close_and_retire_stream(sid, entry, /*send_fin=*/true,
+                                            /*discard_buffered=*/true);
+                }
                 return;
             }
 
@@ -1603,7 +1613,13 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                     if (it == table->streams.end()) continue;
                     entry = it->second;
                 }
-                feed_stream_bytes(entry, payload, frame.length);
+                try {
+                    feed_stream_bytes(entry, payload, frame.length);
+                } catch (const std::bad_alloc&) {
+                    // Preparing a handoff can fail before a worker owns it.
+                    close_and_retire_stream(frame.stream_id, entry, /*send_fin=*/true,
+                                            /*discard_buffered=*/true);
+                }
                 continue;
             }
 
@@ -1757,6 +1773,13 @@ LandFn make_anytls_landing(AnyTlsLandingConfig config) {
                 }
             }
 
+            if (write_ok && is_fresh) {
+                try {
+                    spawn_detached_worker([session] { run_client_reader_loop(session); });
+                } catch (...) {
+                    write_ok = false;
+                }
+            }
             if (!write_ok) {
                 {
                     std::lock_guard<std::mutex> slock(session->streams_mutex);
@@ -1766,10 +1789,6 @@ LandFn make_anytls_landing(AnyTlsLandingConfig config) {
                 pool->remove_session(session);
                 session->active_streams.fetch_sub(1, std::memory_order_acq_rel);
                 return is_fresh ? OpenResult::HardFail : OpenResult::RetryFresh;
-            }
-
-            if (is_fresh) {
-                std::thread([session]() { run_client_reader_loop(session); }).detach();
             }
 
             // Wait with a bounded wall-clock deadline for server v=2 acknowledgement
