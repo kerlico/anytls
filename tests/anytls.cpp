@@ -1661,6 +1661,27 @@ void test_p0_p1_regressions(uint16_t tls_port, uint16_t echo_port, const std::st
     }
 }
 
+// Keep incomplete handshakes alive across stop. The listener must join before
+// its descriptor can be recycled and no late worker may miss shutdown.
+void test_listener_stop(const std::string& cert, const std::string& key) {
+    Outbound out;
+    Stats stats;
+    for (int round = 0; round < 12; ++round) {
+        uint16_t port = free_port();
+        std::vector<int> peers;
+        {
+            AnyTlsInbound node("stop", out, stats);
+            assert(node.listen("127.0.0.1", port, cert, key));
+            for (int i = 0; i < round % 5; ++i) {
+                int fd = anytls_internal::dial_tcp_host("127.0.0.1", port, nullptr);
+                assert(fd >= 0);
+                peers.push_back(fd);
+            }
+        }
+        for (int fd : peers) ::close(fd);
+    }
+}
+
 int main() {
     uint16_t echo_port = start_echo();
     uint16_t tls_port = free_port();
@@ -1668,6 +1689,8 @@ int main() {
     std::string cert = load_test_artifact("test-cert.crt");
     std::string key = load_test_artifact("test-cert.key");
     assert(!cert.empty() && !key.empty());
+
+    test_listener_stop(cert, key);
 
     Stats stats;
     Outbound outbound;

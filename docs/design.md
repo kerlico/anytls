@@ -88,6 +88,8 @@ stateDiagram-v2
     Session --> [*] : carrier closes
 ```
 
+On shutdown, a stop pipe wakes the accept thread even on platforms where a listening socket rejects `shutdown`. Both descriptors in the poll set stay open until the thread joins. Only then does the inbound interrupt active handshakes and sessions and wait for workers to finish under the connection mutex.
+
 ## 6. Data plane
 
 One carrier connection multiplexes many streams; per-stream frames are decoded from the shared carrier buffer and handed to `kerlico-outbound` one `Handoff` per stream. `cmdWaste` padding is discarded without allocation. The landing dialer multiplexes its streams over one carrier per endpoint and honors ordered failover.
@@ -131,7 +133,7 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback |
+| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback, 5. listener teardown with incomplete handshakes |
 
 ## 10. Performance
 

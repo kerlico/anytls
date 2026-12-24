@@ -14,6 +14,8 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -960,22 +962,16 @@ AnyTlsInbound::AnyTlsInbound(std::string tag, Outbound& outbound, Stats& stats)
 
 AnyTlsInbound::~AnyTlsInbound() {
     stopping_.store(true, std::memory_order_release);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
-    {
-        std::lock_guard<std::mutex> lock(conn_mutex_);
-        for (int cfd : active_fds_) {
-            ::shutdown(cfd, SHUT_RDWR);
-        }
-    }
-    if (accept_thread_.joinable()) {
-        accept_thread_.join();
-    }
+    // macOS can reject shutdown on a listener with ENOTCONN. Pipe EOF
+    // wakes poll while both polled descriptors stay stable until join.
+    if (stop_pipe_[1] >= 0) ::close(stop_pipe_[1]);
+    if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);
+    if (accept_thread_.joinable()) accept_thread_.join();
+    if (listen_fd_ >= 0) ::close(listen_fd_);
+    if (stop_pipe_[0] >= 0) ::close(stop_pipe_[0]);
     {
         std::unique_lock<std::mutex> lock(conn_mutex_);
+        for (int fd : active_fds_) ::shutdown(fd, SHUT_RDWR);
         conn_cv_.wait(lock, [&] { return active_workers_ == 0; });
     }
     if (ctx_) {
@@ -1078,8 +1074,7 @@ bool AnyTlsInbound::listen(const std::string& address, uint16_t port,
         return false;
     }
 
-    listen_fd_ = bind_tcp_listener(address, port);
-    if (listen_fd_ < 0) {
+    if (!prepare_listener(address, port)) {
         SSL_CTX_free(ctx_);
         ctx_ = nullptr;
         return false;
@@ -1108,8 +1103,7 @@ bool AnyTlsInbound::listen_shadowtls(const std::string& address, uint16_t port,
         return false;
     }
 
-    listen_fd_ = bind_tcp_listener(address, port);
-    if (listen_fd_ < 0) return false;
+    if (!prepare_listener(address, port)) return false;
 
     shadow_config_ = shadow;
     shadow_passwords_ = std::move(pws);
@@ -1124,12 +1118,9 @@ void AnyTlsInbound::track_connection(int fd) {
 }
 
 void AnyTlsInbound::untrack_connection(int fd) {
-    {
-        std::lock_guard<std::mutex> lock(conn_mutex_);
-        active_fds_.erase(fd);
-        if (active_workers_ > 0) --active_workers_;
-    }
-    conn_cv_.notify_all();
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    active_fds_.erase(fd);
+    if (--active_workers_ == 0) conn_cv_.notify_all();
 }
 
 bool AnyTlsInbound::track_worker() {
@@ -1140,23 +1131,37 @@ bool AnyTlsInbound::track_worker() {
 }
 
 void AnyTlsInbound::untrack_worker() {
-    {
-        std::lock_guard<std::mutex> lock(conn_mutex_);
-        if (active_workers_ > 0) --active_workers_;
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    if (--active_workers_ == 0) conn_cv_.notify_all();
+}
+
+bool AnyTlsInbound::prepare_listener(const std::string& address, uint16_t port) {
+    int fd = bind_tcp_listener(address, port);
+    if (fd < 0) return false;
+    int flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 || ::pipe(stop_pipe_) < 0) {
+        ::close(fd);
+        return false;
     }
-    conn_cv_.notify_all();
+    listen_fd_ = fd;
+    return true;
 }
 
 void AnyTlsInbound::serve() {
+    pollfd events[] = {{listen_fd_, POLLIN, 0}, {stop_pipe_[0], POLLIN, 0}};
     while (!stopping_.load(std::memory_order_acquire)) {
-        int fd = ::accept(listen_fd_, nullptr, nullptr);
-        if (fd < 0) {
-            if (stopping_.load(std::memory_order_acquire)) break;
-            continue;
-        }
-        if (stopping_.load(std::memory_order_acquire)) {
-            ::close(fd);
+        if (::poll(events, 2, -1) < 0) {
+            if (errno == EINTR) continue;
             break;
+        }
+        if (events[1].revents || !(events[0].revents & POLLIN)) break;
+        int fd = ::accept(listen_fd_, nullptr, nullptr);
+        if (fd < 0) continue;
+        // BSD inherits O_NONBLOCK on accepted sockets. Carriers use blocking I/O.
+        int flags = ::fcntl(fd, F_GETFL);
+        if (flags < 0 || ((flags & O_NONBLOCK) && ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0)) {
+            ::close(fd);
+            continue;
         }
         track_connection(fd);
         spawn_detached_worker([this, fd]() { handle_connection(fd); });
