@@ -384,12 +384,13 @@ public:
     SSL* raw_ssl() { return ssl_; }
     int raw_fd() const { return fd_; }
 
-    bool authenticate(const std::string& password) {
+    bool authenticate(const std::string& password, const std::vector<uint8_t>& frames = {}) {
         uint8_t digest[SHA256_DIGEST_LENGTH];
         SHA256(reinterpret_cast<const uint8_t*>(password.data()), password.size(), digest);
         std::vector<uint8_t> auth(digest, digest + sizeof digest);
         auth.push_back(0);
         auth.push_back(0);
+        auth.insert(auth.end(), frames.begin(), frames.end());
         return ssl_write_all(ssl_, auth.data(), auth.size());
     }
 
@@ -1890,26 +1891,36 @@ int main() {
     assert(inbound.listen("127.0.0.1", tls_port, cert, key));
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    // Existing baseline test 1: Correct password relays through the echo.
+    // Send the same complete request with each password. The server can close
+    // as soon as it sees invalid auth, so no later write can be required.
     {
-        TestClient client(tls_port);
-        assert(client.valid());
-        assert(client.authenticate("secret"));
         const std::vector<uint8_t> payload = {'a', 'n', 'y', 'p', 'i', 'n', 'g'};
-        assert(client.open_stream(1, echo_port, payload));
-        auto reply = client.read_reply(1, payload.size());
-        assert(reply == payload);
-    }
+        std::vector<uint8_t> request = {1, 127, 0, 0, 1, uint8_t(echo_port >> 8),
+                                        uint8_t(echo_port)};
+        request.insert(request.end(), payload.begin(), payload.end());
+        std::vector<uint8_t> frames;
+        const uint8_t settings[] = {'v', '=', '2'};
+        anytls_internal::append_frame(frames, kCmdSettings, 0, settings, sizeof settings);
+        anytls_internal::append_frame(frames, kCmdSyn, 1, nullptr, 0);
+        anytls_internal::append_frame(frames, kCmdPsh, 1, request.data(), request.size());
 
-    // Existing baseline test 2: Wrong password closes before session frames arrive.
-    {
-        TestClient client(tls_port);
-        assert(client.valid());
-        assert(client.authenticate("wrong"));
-        const std::vector<uint8_t> payload = {'x'};
-        assert(client.open_stream(1, echo_port, payload));
-        auto reply = client.read_reply(1, 1);
-        assert(reply.empty());
+        TestClient valid(tls_port);
+        assert(valid.valid());
+        assert(valid.authenticate("secret", frames));
+        assert(valid.read_reply(1, payload.size()) == payload);
+        const char* uplink = "inbound>>>any-node>>>traffic>>>uplink";
+        assert(stats.get(uplink) == payload.size());
+
+        TestClient invalid(tls_port);
+        assert(invalid.valid());
+        assert(invalid.authenticate("wrong", frames));
+        timeval timeout{5, 0};
+        assert(::setsockopt(invalid.raw_fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                            sizeof timeout) == 0);
+        // Require EOF. A timeout or a failed read returns a negative value.
+        uint8_t byte;
+        assert(SSL_read(invalid.raw_ssl(), &byte, 1) == 0);
+        assert(stats.get(uplink) == payload.size());
     }
 
     // Official wire compatibility: split auth, waste, heartbeat, v=2, multiplexing, mihomo UoT.
