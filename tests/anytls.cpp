@@ -2326,6 +2326,72 @@ int main() {
     // P0 + P1 regression tests (HOL isolation, deferred CmdSynAck, pooling, >65535 padding, ShadowTLS HRR/downgrade/rec_len).
     test_p0_p1_regressions(tls_port, echo_port, cert, key);
 
+    // Regression: TCP half-close (close_write / CmdFin) through a non-adopted
+    // landing must still deliver the entire downlink response.
+    {
+        struct HalfCloseLandingStream final : public InboundStream {
+            std::string req;
+            size_t read_off{0};
+            bool write_closed{false};
+            std::mutex mu;
+            std::condition_variable cv;
+            size_t write(const uint8_t* data, size_t len) override {
+                std::lock_guard<std::mutex> lock(mu);
+                req.append(reinterpret_cast<const char*>(data), len);
+                return len;
+            }
+            void close_write() override {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    write_closed = true;
+                }
+                cv.notify_all();
+            }
+            size_t read(uint8_t* buf, size_t cap) override {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait(lock, [&] { return write_closed; });
+                if (read_off >= req.size()) return 0;
+                size_t n = std::min(cap, req.size() - read_off);
+                std::memcpy(buf, req.data() + read_off, n);
+                read_off += n;
+                return n;
+            }
+        };
+
+        Stats lstats;
+        Outbound lout;
+        lout.add_landing_endpoint(
+            {"halfclose", [](const Destination&) -> std::shared_ptr<InboundStream> {
+                 return std::make_shared<HalfCloseLandingStream>();
+             }});
+        lout.add_landing_policy({"halfclose", {"halfclose"}});
+        NodeRoute lroute;
+        lroute.default_choice = OutboundChoice::Landing;
+        lroute.landing_policy = "halfclose";
+        lout.set_node_route("hc-node", lroute);
+
+        AnyTlsInbound hc_inbound("hc-node", lout, lstats);
+        assert(hc_inbound.add_user({"alice", "secret"}));
+        uint16_t hc_port = free_port();
+        assert(hc_inbound.listen("127.0.0.1", hc_port, cert, key));
+
+        AnyTlsLandingConfig cfg;
+        cfg.address = "127.0.0.1";
+        cfg.port = hc_port;
+        cfg.password = "secret";
+        cfg.server_name = "localhost";
+        cfg.ca_pem = cert;
+        auto dial = make_anytls_landing(cfg);
+        auto stream = dial(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+        assert(stream);
+        auto payload = make_pattern(32768, 0x5A);
+        stream_write_all(*stream, payload.data(), payload.size());
+        stream->close_write();
+        auto reply = stream_read_exact(*stream, payload.size());
+        assert(reply == payload);
+        stream.reset();
+    }
+
     std::printf("anytls inbound + landing + shadowtls v1/v2/v3 end-to-end tests ok\n");
     return 0;
 }

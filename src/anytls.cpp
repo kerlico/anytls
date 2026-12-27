@@ -421,7 +421,7 @@ public:
         if (length == 0) return 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (local_closed_ || remote_eof_) return 0;
+            if (local_closed_ || down_closed_) return 0;
         }
         if (!transport_->send_psh_data(stream_id_, data, length)) {
             close_from_peer();
