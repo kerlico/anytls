@@ -10,6 +10,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hkdf.h>
+#include <openssl/hmac.h>
 #include <openssl/nid.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -1339,8 +1340,22 @@ void apply_v3_xor(uint8_t* bytes, size_t len, const std::array<uint8_t, 32>& mas
 // --------------------------------------------------------------- HmacSha1 ---
 
 HmacSha1::HmacSha1(const std::string& password) {
-    HMAC_CTX_init(&ctx_);
-    HMAC_Init_ex(&ctx_, password.data(), password.size(), EVP_sha1(), nullptr);
+    uint8_t key_block[64]{};
+    if (password.size() > sizeof key_block) {
+        SHA1(reinterpret_cast<const uint8_t*>(password.data()), password.size(), key_block);
+    } else if (!password.empty()) {
+        std::memcpy(key_block, password.data(), password.size());
+    }
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    for (size_t i = 0; i < 64; ++i) {
+        ipad[i] = key_block[i] ^ 0x36;
+        opad[i] = key_block[i] ^ 0x5c;
+    }
+    SHA1_Init(&inner_);
+    SHA1_Update(&inner_, ipad, sizeof ipad);
+    SHA1_Init(&outer_base_);
+    SHA1_Update(&outer_base_, opad, sizeof opad);
 }
 
 HmacSha1::HmacSha1(const std::string& password, const std::array<uint8_t, 32>& random,
@@ -1353,50 +1368,32 @@ HmacSha1::HmacSha1(const std::string& password, const std::array<uint8_t, 32>& r
     }
 }
 
-HmacSha1::HmacSha1(const HmacSha1& other) {
-    HMAC_CTX_init(&ctx_);
-    HMAC_CTX_copy_ex(&ctx_, &other.ctx_);
-}
-
-HmacSha1& HmacSha1::operator=(const HmacSha1& other) {
-    if (this != &other) {
-        HMAC_CTX_copy_ex(&ctx_, &other.ctx_);
-    }
-    return *this;
-}
-
-HmacSha1::~HmacSha1() {
-    HMAC_CTX_cleanup(&ctx_);
-}
-
 void HmacSha1::update(const uint8_t* data, size_t len) {
     if (len > 0 && data != nullptr) {
-        HMAC_Update(&ctx_, data, len);
+        SHA1_Update(&inner_, data, len);
     }
 }
 
 std::array<uint8_t, 4> HmacSha1::tag4() const {
-    HMAC_CTX copy{};
-    HMAC_CTX_init(&copy);
-    HMAC_CTX_copy_ex(&copy, &ctx_);
-    uint8_t digest[EVP_MAX_MD_SIZE]{};
-    unsigned int len = 0;
-    HMAC_Final(&copy, digest, &len);
-    HMAC_CTX_cleanup(&copy);
+    SHA_CTX in = inner_;
+    SHA_CTX out = outer_base_;
+    uint8_t digest[SHA_DIGEST_LENGTH];
+    SHA1_Final(digest, &in);
+    SHA1_Update(&out, digest, sizeof digest);
+    SHA1_Final(digest, &out);
     return {digest[0], digest[1], digest[2], digest[3]};
 }
 
 std::array<uint8_t, 8> HmacSha1::tag8() const {
-    HMAC_CTX copy{};
-    HMAC_CTX_init(&copy);
-    HMAC_CTX_copy_ex(&copy, &ctx_);
-    uint8_t digest[EVP_MAX_MD_SIZE]{};
-    unsigned int len = 0;
-    HMAC_Final(&copy, digest, &len);
-    HMAC_CTX_cleanup(&copy);
-    std::array<uint8_t, 8> out{};
-    std::memcpy(out.data(), digest, 8);
-    return out;
+    SHA_CTX in = inner_;
+    SHA_CTX out = outer_base_;
+    uint8_t digest[SHA_DIGEST_LENGTH];
+    SHA1_Final(digest, &in);
+    SHA1_Update(&out, digest, sizeof digest);
+    SHA1_Final(digest, &out);
+    std::array<uint8_t, 8> tag{};
+    std::memcpy(tag.data(), digest, 8);
+    return tag;
 }
 
 // -------------------------------------------------- ClientHello Inspection ---
@@ -1503,9 +1500,7 @@ ssize_t ShadowTlsV2Transport::read_some(uint8_t* buf, size_t cap) {
 
     auto refill_rx = [this]() -> ssize_t {
         if (closed_.load(std::memory_order_acquire)) return 0;
-        if (rx_wire_.size() < kTransportRxBufSize) {
-            rx_wire_.resize(kTransportRxBufSize);
-        }
+        rx_wire_.ensure_capacity(kTransportRxBufSize);
         ssize_t got = fd_read_some(fd_, rx_wire_.data(), kTransportRxBufSize);
         if (got > 0) {
             rx_pos_ = 0;
@@ -1611,14 +1606,19 @@ void ShadowTlsV2Transport::set_read_timeout_ms(int timeout_ms) {
 ShadowTlsV3Transport::ShadowTlsV3Transport(int fd, HmacSha1 read_mac, HmacSha1 write_mac,
                                            std::optional<HmacSha1> ignore_mac,
                                            std::vector<uint8_t> initial_read)
-    : fd_(fd),
+    : TransportIo(true, kMaxTlsPlain - kShadowV3TagLen - kFrameHeaderSize),
+      fd_(fd),
       read_mac_(std::move(read_mac)),
       ignore_mac_(std::move(ignore_mac)),
-      rx_wire_(std::move(initial_read)),
       active_in_rx_buf_(false),
       active_pos_(0),
-      active_end_(rx_wire_.size()),
-      write_mac_(std::move(write_mac)) {}
+      active_end_(initial_read.size()),
+      write_mac_(std::move(write_mac)) {
+    if (!initial_read.empty()) {
+        rx_wire_.ensure_capacity(initial_read.size());
+        std::memcpy(rx_wire_.data(), initial_read.data(), initial_read.size());
+    }
+}
 
 ShadowTlsV3Transport::~ShadowTlsV3Transport() {
     close();
@@ -1631,15 +1631,17 @@ ShadowTlsV3Transport::~ShadowTlsV3Transport() {
 ssize_t ShadowTlsV3Transport::read_some(uint8_t* buf, size_t cap) {
     if (cap == 0) return 0;
 
-    auto refill_rx = [this]() -> ssize_t {
+    size_t rx_refill_size = 16384;
+    auto refill_rx = [this, &rx_refill_size]() -> ssize_t {
         if (closed_.load(std::memory_order_acquire)) return 0;
-        if (rx_buf_.size() < kTransportRxBufSize) {
-            rx_buf_.resize(kTransportRxBufSize);
-        }
-        ssize_t got = fd_read_some(fd_, rx_buf_.data(), kTransportRxBufSize);
+        rx_buf_.ensure_capacity(rx_refill_size);
+        ssize_t got = fd_read_some(fd_, rx_buf_.data(), rx_refill_size);
         if (got > 0) {
             rx_buf_pos_ = 0;
             rx_buf_len_ = static_cast<size_t>(got);
+            if (static_cast<size_t>(got) == rx_refill_size && rx_refill_size < 65536) {
+                rx_refill_size = 65536;
+            }
         }
         return got;
     };
@@ -1674,9 +1676,7 @@ ssize_t ShadowTlsV3Transport::read_some(uint8_t* buf, size_t cap) {
             rx_buf_pos_ += body_len;
             in_rx_buf = true;
         } else {
-            if (rx_wire_.size() < body_len) {
-                rx_wire_.resize(body_len);
-            }
+            rx_wire_.ensure_capacity(body_len);
             size_t have = rx_buf_len_ - rx_buf_pos_;
             if (have > 0) {
                 std::memcpy(rx_wire_.data(), rx_buf_.data() + rx_buf_pos_, have);
@@ -1735,30 +1735,38 @@ ssize_t ShadowTlsV3Transport::read_some(uint8_t* buf, size_t cap) {
 bool ShadowTlsV3Transport::write_locked(const uint8_t* data, size_t len) {
     if (closed_.load(std::memory_order_acquire)) return false;
 
+    constexpr size_t kMaxPayload = kMaxTlsPlain - kShadowV3TagLen;
     size_t offset = 0;
     while (offset < len) {
-        size_t chunk = std::min<size_t>(kMaxTlsPlain - kShadowV3TagLen, len - offset);
-        write_mac_.update(data + offset, chunk);
-        auto tag = write_mac_.tag4();
-        write_mac_.update(tag.data(), tag.size());
+        uint8_t hdrs[kMaxBatchRecords][5 + kShadowV3TagLen];
+        iovec iov[kMaxBatchRecords * 2];
+        int niov = 0;
+        for (size_t i = 0; i < kMaxBatchRecords && offset < len; ++i) {
+            const size_t chunk = std::min<size_t>(kMaxPayload, len - offset);
+            write_mac_.update(data + offset, chunk);
+            auto tag = write_mac_.tag4();
+            write_mac_.update(tag.data(), tag.size());
 
-        uint16_t rec_len = static_cast<uint16_t>(kShadowV3TagLen + chunk);
-        uint8_t hdr[5 + kShadowV3TagLen] = {
-            kTlsApplicationData,
-            0x03,
-            0x03,
-            static_cast<uint8_t>((rec_len >> 8) & 0xFF),
-            static_cast<uint8_t>(rec_len & 0xFF),
-            tag[0],
-            tag[1],
-            tag[2],
-            tag[3],
-        };
-        if (!fd_writev_all(fd_, hdr, sizeof hdr, data + offset, chunk)) {
+            const uint16_t rec_len = static_cast<uint16_t>(kShadowV3TagLen + chunk);
+            hdrs[i][0] = kTlsApplicationData;
+            hdrs[i][1] = 0x03;
+            hdrs[i][2] = 0x03;
+            hdrs[i][3] = static_cast<uint8_t>((rec_len >> 8) & 0xFF);
+            hdrs[i][4] = static_cast<uint8_t>(rec_len & 0xFF);
+            std::memcpy(hdrs[i] + 5, tag.data(), kShadowV3TagLen);
+
+            iov[niov].iov_base = hdrs[i];
+            iov[niov].iov_len = sizeof hdrs[i];
+            ++niov;
+            iov[niov].iov_base = const_cast<uint8_t*>(data + offset);
+            iov[niov].iov_len = chunk;
+            ++niov;
+            offset += chunk;
+        }
+        if (!fd_writev_list_all(fd_, iov, niov)) {
             close();
             return false;
         }
-        offset += chunk;
     }
     return true;
 }

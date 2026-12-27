@@ -2,7 +2,7 @@
 
 #include "wire.hpp"
 
-#include <openssl/hmac.h>
+#include <openssl/sha.h>
 
 #include <array>
 #include <atomic>
@@ -17,22 +17,23 @@
 
 namespace kerlico::anytls_internal {
 
-// Copyable RAII wrapper around BoringSSL HMAC-SHA1 context.
+// Copyable zero-allocation HMAC-SHA1 backed by pre-keyed POD SHA_CTX states.
 class HmacSha1 {
 public:
     explicit HmacSha1(const std::string& password);
     HmacSha1(const std::string& password, const std::array<uint8_t, 32>& random,
              std::optional<uint8_t> direction = std::nullopt);
-    HmacSha1(const HmacSha1& other);
-    HmacSha1& operator=(const HmacSha1& other);
-    ~HmacSha1();
+    HmacSha1(const HmacSha1&) = default;
+    HmacSha1& operator=(const HmacSha1&) = default;
+    ~HmacSha1() = default;
 
     void update(const uint8_t* data, size_t len);
     std::array<uint8_t, 4> tag4() const;
     std::array<uint8_t, 8> tag8() const;
 
 private:
-    HMAC_CTX ctx_{};
+    SHA_CTX inner_{};
+    SHA_CTX outer_base_{};
 };
 
 // Extracts SNI hostname from a full TLS ClientHello record (`5 + body` bytes).
@@ -66,7 +67,7 @@ private:
     std::atomic<bool> closed_{false};
     std::vector<uint8_t> prebuf_;
     size_t prebuf_pos_{0};
-    std::vector<uint8_t> rx_wire_;
+    AlignedRawBuf rx_wire_;
     size_t rx_pos_{0};
     size_t rx_len_{0};
     uint8_t head_[5]{};
@@ -98,10 +99,10 @@ private:
     std::atomic<bool> closed_{false};
     HmacSha1 read_mac_;
     std::optional<HmacSha1> ignore_mac_;
-    std::vector<uint8_t> rx_buf_;
+    AlignedRawBuf rx_buf_;
     size_t rx_buf_pos_{0};
     size_t rx_buf_len_{0};
-    std::vector<uint8_t> rx_wire_;
+    AlignedRawBuf rx_wire_;
     bool active_in_rx_buf_{false};
     size_t active_pos_{0};
     size_t active_end_{0};

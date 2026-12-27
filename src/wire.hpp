@@ -12,9 +12,14 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <openssl/aead.h>
+#include <openssl/digest.h>
+#include <openssl/hkdf.h>
+#include <openssl/ssl.h>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <vector>
 
 namespace kerlico::anytls_internal {
@@ -81,6 +86,7 @@ bool fd_read_exact_deadline(int fd, uint8_t* buf, size_t len,
 bool fd_write_all(int fd, const uint8_t* data, size_t len);
 bool fd_writev_all(int fd, const uint8_t* hdr, size_t hdr_len, const uint8_t* body,
                    size_t body_len);
+bool fd_writev_list_all(int fd, iovec* iov, int iov_cnt);
 int bind_tcp_listener(const std::string& address, uint16_t port);
 int dial_tcp_host(const std::string& host, uint16_t port, const DnsResolver* dns,
                   int timeout_ms = kHandshakeTimeoutMs);
@@ -162,13 +168,23 @@ public:
 
     bool send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, size_t len);
     bool send_psh_data(uint32_t sid, const uint8_t* data, size_t len);
+    bool cork_psh_data(uint32_t sid, const uint8_t* data, size_t len, bool& added_dirty);
+    bool cork_recv_tcp(uint32_t sid, int target_fd, int64_t& avail, size_t& out_bytes,
+                       bool& got_eof, bool& added_dirty);
+    bool cork_recv_udp(uint32_t sid, int target_fd, const uint8_t* prefix, size_t prefix_len,
+                       int64_t& avail, AlignedRawBuf& fallback_scratch,
+                       size_t& out_bytes, bool& added_dirty);
+    bool flush_cork();
+    void release_cork_buffer();
 
 protected:
-    // Only the TLS carrier can split a contiguous batch at exactly 16 KiB.
-    explicit TransportIo(bool batch_psh = false) : batch_psh_(batch_psh) {}
+    // Only carriers that can batch multiple PSH frames into contiguous records set batch_psh.
+    explicit TransportIo(bool batch_psh = false, size_t max_psh_data = kMaxCoalescedPshData)
+        : batch_psh_(batch_psh), max_psh_data_(max_psh_data) {}
 
     // Invoked with `write_mutex_` held and `len > 0`.
     virtual bool write_locked(const uint8_t* data, size_t len) = 0;
+    bool flush_cork_locked();
 
     static int64_t steady_now_sec() noexcept {
         return std::chrono::duration_cast<std::chrono::seconds>(
@@ -192,7 +208,10 @@ protected:
 
     std::mutex write_mutex_;
     const bool batch_psh_;
+    const size_t max_psh_data_;
     AlignedRawBuf tx_scratch_;
+    AlignedRawBuf cork_buf_;
+    size_t cork_used_{0};
     std::atomic<int64_t> last_io_sec_{steady_now_sec()};
     std::atomic<bool> steady_idle_mode_{false};
 };
@@ -230,20 +249,55 @@ protected:
 private:
     int fd_{-1};
     std::atomic<bool> closed_{false};
-    std::vector<uint8_t> rx_buf_;
+    AlignedRawBuf rx_buf_;
     size_t rx_pos_{0};
     size_t rx_len_{0};
 };
 
-// BoringSSL TLS 1.2/1.3 transport backed by a memory BIO pair so concurrent
-// reads and writes never touch `SSL*` simultaneously and socket I/O never
-// blocks behind the SSL state lock.
+// Direct post-handshake TLS 1.3 record AEAD state (RFC 8446 §5.2/§5.3/§7.3).
+struct Tls13Cipher {
+    EVP_AEAD_CTX ctx{};
+    const EVP_MD* md{nullptr};
+    const EVP_AEAD* aead{nullptr};
+    uint8_t secret[EVP_MAX_MD_SIZE]{};
+    size_t hash_len{0};
+    size_t key_len{0};
+    uint8_t iv[12]{};
+    uint32_t iv_lo{0};
+    uint64_t iv_hi{0};
+    uint64_t seq{0};
+    bool active{false};
+
+    Tls13Cipher() noexcept { EVP_AEAD_CTX_zero(&ctx); }
+    ~Tls13Cipher() noexcept { cleanup(); }
+    Tls13Cipher(const Tls13Cipher&) = delete;
+    Tls13Cipher& operator=(const Tls13Cipher&) = delete;
+
+    bool init(uint16_t suite_id, const uint8_t* traffic_secret, size_t secret_len,
+              uint64_t initial_seq) noexcept;
+    bool advance_key_update() noexcept;
+    void cleanup() noexcept;
+    size_t seal_record(uint8_t* __restrict dst, uint8_t content_type,
+                       const uint8_t* __restrict payload, size_t len) noexcept;
+    bool open_record_inplace(uint8_t* __restrict rec, size_t rec_len,
+                             uint8_t& content_type, size_t& out_plain_len) noexcept;
+
+private:
+    bool derive_and_install_key() noexcept;
+    void make_nonce(uint64_t s, uint8_t out[12]) const noexcept;
+};
+
+// BoringSSL TLS 1.2/1.3 transport backed by a memory BIO pair for handshake
+// and TLS 1.2, transitioning completed TLS 1.3 connections to lock-split
+// direct EVP_AEAD_CTX record I/O and freeing SSL*/BIO.
 class TlsTransport final : public TransportIo {
 public:
     ~TlsTransport() override;
 
     static std::shared_ptr<TlsTransport> accept_server(int fd, SSL_CTX* server_ctx);
-    static std::shared_ptr<TlsTransport> connect_client(int fd, const AnyTlsLandingConfig& cfg);
+    static SSL_CTX* build_client_ctx(const AnyTlsLandingConfig& cfg);
+    static std::shared_ptr<TlsTransport> connect_client(int fd, const AnyTlsLandingConfig& cfg,
+                                                        SSL_CTX* shared_ctx = nullptr);
 
     ssize_t read_some(uint8_t* buf, size_t cap) override;
     void close() override;
@@ -256,7 +310,12 @@ protected:
 private:
     TlsTransport(int fd, SSL* ssl, BIO* rbio, BIO* wbio, SSL_CTX* owned_ctx);
     bool run_handshake(bool is_server);
-    bool flush_wbio_locked(std::vector<uint8_t>& out, size_t& out_len);
+    bool try_enable_direct_tls13(bool is_server);
+    bool handle_tls13_handshake_bytes(const uint8_t* data, size_t len);
+    bool handle_tls13_alert(const uint8_t* data, size_t len, ssize_t& result);
+    ssize_t read_some_tls13(uint8_t* buf, size_t cap);
+    bool write_locked_tls13(const uint8_t* data, size_t len);
+    bool flush_wbio_locked(AlignedRawBuf& out, size_t& out_len);
 
     int fd_{-1};
     SSL* ssl_{nullptr};
@@ -264,11 +323,25 @@ private:
     BIO* wbio_{nullptr};
     SSL_CTX* owned_ctx_{nullptr};
     std::atomic<bool> closed_{false};
+    bool direct_tls13_{false};
+    bool is_server_{false};
 
     // Lock hierarchy: `write_mutex_` (in TransportIo) is ALWAYS acquired before `ssl_mutex_`
-    // when both are needed; `tx_sealed_` is protected by `write_mutex_`.
+    // when both are needed; `tx_wire_` and `tx_tls13_` are protected by `write_mutex_`.
     std::mutex ssl_mutex_;
-    std::vector<uint8_t> tx_sealed_;
+    alignas(64) Tls13Cipher tx_tls13_;
+    AlignedRawBuf tx_wire_;
+
+    // Single-reader-only TLS 1.3 RX state (zero mutex contention on steady-state reads).
+    alignas(64) Tls13Cipher rx_tls13_;
+    AlignedRawBuf rx_wire_;
+    size_t rx_wire_pos_{0};
+    size_t rx_wire_len_{0};
+    size_t plain_pos_{0};
+    size_t plain_end_{0};
+    std::vector<uint8_t> hs_buf_;
+    uint32_t consec_warnings_{0};
+    uint32_t consec_key_updates_{0};
 };
 
 }  // namespace kerlico::anytls_internal

@@ -66,6 +66,8 @@ LandFn make_anytls_landing(AnyTlsLandingConfig config);
 
 namespace anytls_internal {
 class TransportIo;
+class AnyTlsRelayReactor;
+struct AccountMap;
 struct PaddingScheme;
 }  // namespace anytls_internal
 
@@ -98,12 +100,13 @@ private:
     void handle_shadowtls_connection(int fd);
     bool authenticate(anytls_internal::TransportIo& transport,
                       std::shared_ptr<const std::string>& account,
-                      std::array<uint8_t, 32>& user_hash);
+                      std::array<uint8_t, 32>& user_hash, uint64_t& verified_epoch);
     bool is_current_user(const std::array<uint8_t, 32>& hash,
-                         const std::shared_ptr<const std::string>& account);
+                         const std::shared_ptr<const std::string>& account,
+                         uint64_t& verified_epoch);
     void session_loop(std::shared_ptr<anytls_internal::TransportIo> transport,
                       std::shared_ptr<const std::string> account,
-                      const std::array<uint8_t, 32>& user_hash);
+                      const std::array<uint8_t, 32>& user_hash, uint64_t verified_epoch);
     template <typename Fn>
     bool start_worker(int fd, Fn&& task);
     void untrack_connection(int fd);
@@ -116,6 +119,7 @@ private:
     std::vector<std::string> shadow_passwords_;
     int listen_fd_{-1};
     StopPipe stop_pipe_;
+    std::shared_ptr<anytls_internal::AnyTlsRelayReactor> reactor_;
     std::thread accept_thread_;
     std::function<void()> before_start_;
     std::atomic<bool> stopping_{false};
@@ -126,7 +130,8 @@ private:
     size_t active_workers_{0};
 
     std::mutex accounts_mutex_;
-    std::map<std::array<uint8_t, 32>, std::shared_ptr<const std::string>> hashed_;
+    std::atomic<uint64_t> accounts_epoch_{1};
+    std::shared_ptr<anytls_internal::AccountMap> accounts_;
 };
 
 }  // namespace kerlico
