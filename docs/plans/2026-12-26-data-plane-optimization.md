@@ -102,20 +102,20 @@ Run `AnyTlsInbound` + `Outbound` (`NativeV4`) in an isolated child process (`ser
 
 ```bash
 export PATH=/tmp/kerlico-cmake/cmake/data/bin:$PATH
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/anytls -B build-anytls \
-  -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico
+cmake -S . -B build-anytls \
+  -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR=<path-to-kerlico>
 cmake --build build-anytls -j8
 ctest --test-dir build-anytls --output-on-failure --no-tests=error
 leaks --atExit -- ./build-anytls/tests/kerlico_anytls_test_all
 
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/anytls -B build-anytls-asan \
-  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico \
+cmake -S . -B build-anytls-asan \
+  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=<path-to-kerlico> \
   -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer"
 cmake --build build-anytls-asan -j8
 ctest --test-dir build-anytls-asan --output-on-failure
 
-cmake -S /Users/fengyuchen/Desktop/kerlico-protocols/anytls -B build-anytls-tsan \
-  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=/Users/fengyuchen/Desktop/kerlico \
+cmake -S . -B build-anytls-tsan \
+  -DCMAKE_BUILD_TYPE="" -DKERLICO_SDK_DIR=<path-to-kerlico> \
   -DCMAKE_CXX_FLAGS="-O1 -g -UNDEBUG -fsanitize=thread -fno-omit-frame-pointer"
 cmake --build build-anytls-tsan -j8
 ctest --test-dir build-anytls-tsan --output-on-failure
