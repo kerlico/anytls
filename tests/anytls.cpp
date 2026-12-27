@@ -2116,6 +2116,125 @@ void test_stop_on_blocked_carrier(const std::string& cert, const std::string& ke
     node.stop(peers + 1);
 }
 
+struct PeerMessages {
+    unsigned replies{};
+    unsigned tickets{};
+    static void observe(int writing, int, int type, const void* buf, size_t n, SSL*, void* arg) {
+        if (type != SSL3_RT_HANDSHAKE || n < 4) return;
+        auto* messages = static_cast<PeerMessages*>(arg);
+        const auto* data = static_cast<const uint8_t*>(buf);
+        if (data[0] == SSL3_MT_NEW_SESSION_TICKET) ++messages->tickets;
+        if (!writing && data[0] == SSL3_MT_KEY_UPDATE) {
+            assert(n == 5 && data[1] == 0 && data[2] == 0 && data[3] == 1);
+            assert(data[4] == SSL_KEY_UPDATE_NOT_REQUESTED);
+            ++messages->replies;
+        }
+    }
+};
+
+bssl::UniquePtr<SSL_CTX> tls_contract_ctx(uint16_t version, bool server,
+                                          const std::string& cert, const std::string& key) {
+    bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+    assert(ctx && SSL_CTX_set_min_proto_version(ctx.get(), version));
+    assert(SSL_CTX_set_max_proto_version(ctx.get(), version));
+    bssl::UniquePtr<BIO> c(BIO_new_mem_buf(cert.data(), static_cast<int>(cert.size())));
+    bssl::UniquePtr<X509> x(PEM_read_bio_X509(c.get(), nullptr, nullptr, nullptr));
+    assert(x);
+    if (server) {
+        bssl::UniquePtr<BIO> k(BIO_new_mem_buf(key.data(), static_cast<int>(key.size())));
+        bssl::UniquePtr<EVP_PKEY> pk(PEM_read_bio_PrivateKey(k.get(), nullptr, nullptr, nullptr));
+        assert(pk && SSL_CTX_use_PrivateKey(ctx.get(), pk.get()));
+        assert(SSL_CTX_use_certificate(ctx.get(), x.get()));
+        assert(SSL_CTX_check_private_key(ctx.get()));
+        if (version == TLS1_3_VERSION) assert(SSL_CTX_set_num_tickets(ctx.get(), 2));
+    } else {
+        SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+        assert(X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx.get()), x.get()));
+    }
+    return ctx;
+}
+
+void test_tls_control_peer(const std::string& cert, const std::string& key, uint16_t version,
+                           bool transport_is_server, bool fatal) {
+    auto port = free_port();
+    int listener = bind_tcp_listener("127.0.0.1", port);
+    assert(listener >= 0);
+    int client = dial_tcp_host("127.0.0.1", port, nullptr, 5000);
+    assert(client >= 0);
+    int server = ::accept(listener, nullptr, nullptr);
+    assert(server >= 0);
+    ::close(listener);
+    int peer_fd = transport_is_server ? client : server;
+    int transport_fd = transport_is_server ? server : client;
+    set_socket_timeouts(peer_fd, 5000);
+    auto peer_ctx = tls_contract_ctx(version, !transport_is_server, cert, key);
+    PeerMessages messages;
+    bssl::UniquePtr<SSL> peer(SSL_new(peer_ctx.get()));
+    assert(peer && SSL_set_fd(peer.get(), peer_fd));
+    SSL_set_msg_callback_arg(peer.get(), &messages);
+    SSL_set_msg_callback(peer.get(), PeerMessages::observe);
+    if (transport_is_server) {
+        assert(SSL_set_tlsext_host_name(peer.get(), "localhost"));
+        assert(X509_VERIFY_PARAM_set1_host(SSL_get0_param(peer.get()), "localhost", 9));
+    }
+    constexpr std::array<size_t, 5> lengths{17, 16385, 65536 + 29, 16383, 47};
+    std::thread endpoint([&] {
+        std::shared_ptr<TlsTransport> transport;
+        if (transport_is_server) {
+            auto ctx = tls_contract_ctx(version, true, cert, key);
+            transport = TlsTransport::accept_server(transport_fd, ctx.get());
+        } else {
+            AnyTlsLandingConfig cfg;
+            cfg.address = "127.0.0.1";
+            cfg.port = port;
+            cfg.server_name = "localhost";
+            cfg.ca_pem = cert;
+            transport = TlsTransport::connect_client(transport_fd, cfg);
+        }
+        assert(transport);
+        transport->set_read_timeout_ms(5000);
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            std::vector<uint8_t> request(lengths[i]);
+            for (size_t off = 0; off < request.size();) {
+                size_t take = std::min<size_t>(request.size() - off, 997);
+                auto n = transport->read_some(request.data() + off, take);
+                assert(n > 0 && size_t(n) <= take);
+                off += size_t(n);
+            }
+            assert(request == make_pattern(lengths[i], uint8_t(i + 27)));
+            assert(transport->write_all(request.data(), request.size()));
+        }
+        uint8_t byte;
+        auto n = transport->read_some(&byte, 1);
+        assert(fatal ? n < 0 : n == 0);
+    });
+    assert((transport_is_server ? SSL_connect(peer.get()) : SSL_accept(peer.get())) == 1);
+    assert(SSL_version(peer.get()) == version);
+    unsigned expected_replies = 0;
+    for (size_t i = 0; i < lengths.size(); ++i) {
+        if (version == TLS1_3_VERSION && i >= 1 && i <= 3) {
+            const int type = i == 1 ? SSL_KEY_UPDATE_NOT_REQUESTED : SSL_KEY_UPDATE_REQUESTED;
+            assert(SSL_key_update(peer.get(), type) == 1);
+            if (type == SSL_KEY_UPDATE_REQUESTED) ++expected_replies;
+            if (i == 3) assert(SSL_write(peer.get(), nullptr, 0) == 0);
+        }
+        auto sent = make_pattern(lengths[i], uint8_t(i + 27));
+        assert(ssl_write_all(peer.get(), sent.data(), sent.size()));
+        std::vector<uint8_t> received(sent.size());
+        assert(ssl_read_exact(peer.get(), received.data(), received.size()));
+        assert(received == sent && messages.replies == expected_replies);
+    }
+    if (version == TLS1_3_VERSION) assert(messages.tickets == 2);
+    if (fatal) {
+        assert(SSL_send_fatal_alert(peer.get(), SSL_AD_INTERNAL_ERROR) == 1);
+    } else {
+        assert(SSL_shutdown(peer.get()) >= 0);
+    }
+    endpoint.join();
+    peer.reset();
+    ::close(peer_fd);
+}
+
 void run_all(const std::string& cert, const std::string& key) {
     const int start = count_open_fds();
     test_listener_stop(cert, key);
@@ -2127,6 +2246,12 @@ void run_all(const std::string& cert, const std::string& key) {
         assert(count_open_fds() == start);
     }
     test_stop_on_blocked_carrier(cert, key);
+    assert(count_open_fds() == start);
+    for (bool server : {true, false}) {
+        test_tls_control_peer(cert, key, TLS1_2_VERSION, server, false);
+        test_tls_control_peer(cert, key, TLS1_3_VERSION, server, false);
+        test_tls_control_peer(cert, key, TLS1_3_VERSION, server, true);
+    }
     assert(count_open_fds() == start);
 }
 }  // namespace contract_tests

@@ -2,6 +2,7 @@
 #include "kerlico/core/socket_tune.hpp"
 
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/md5.h>
 #include <openssl/pem.h>
@@ -1060,6 +1061,172 @@ void PlainTcpTransport::set_read_timeout_ms(int timeout_ms) {
     set_socket_rcv_timeout(fd_, timeout_ms);
 }
 
+// ------------------------------------------------------------ Tls13Cipher ---
+
+namespace {
+
+bool tls13_hkdf_expand_label_stack(const EVP_MD* md, const uint8_t* secret, size_t secret_len,
+                                   const char* label, size_t label_len, uint8_t* out,
+                                   size_t out_len) noexcept {
+    // RFC 8446 §7.1: length(2) | len("tls13 " + label)(1) | "tls13 " | label | ctx_len(1)=0
+    uint8_t info[64];
+    const size_t full_label_len = 6 + label_len;
+    if (full_label_len > 255 || 4 + full_label_len > sizeof info) return false;
+    info[0] = static_cast<uint8_t>((out_len >> 8) & 0xFF);
+    info[1] = static_cast<uint8_t>(out_len & 0xFF);
+    info[2] = static_cast<uint8_t>(full_label_len);
+    std::memcpy(info + 3, "tls13 ", 6);
+    std::memcpy(info + 9, label, label_len);
+    info[3 + full_label_len] = 0;
+    return HKDF_expand(out, out_len, md, secret, secret_len, info, 4 + full_label_len) == 1;
+}
+
+}  // namespace
+
+bool Tls13Cipher::init(uint16_t suite_id, const uint8_t* traffic_secret, size_t secret_len,
+                       uint64_t initial_seq) noexcept {
+    cleanup();
+    switch (suite_id) {
+        case 0x1301:  // TLS_AES_128_GCM_SHA256
+            md = EVP_sha256();
+            aead = EVP_aead_aes_128_gcm();
+            hash_len = 32;
+            key_len = 16;
+            break;
+        case 0x1302:  // TLS_AES_256_GCM_SHA384
+            md = EVP_sha384();
+            aead = EVP_aead_aes_256_gcm();
+            hash_len = 48;
+            key_len = 32;
+            break;
+        case 0x1303:  // TLS_CHACHA20_POLY1305_SHA256
+            md = EVP_sha256();
+            aead = EVP_aead_chacha20_poly1305();
+            hash_len = 32;
+            key_len = 32;
+            break;
+        default:
+            return false;
+    }
+    if (!traffic_secret || secret_len != hash_len) return false;
+    std::memcpy(secret, traffic_secret, hash_len);
+    seq = initial_seq;
+    if (!derive_and_install_key()) {
+        cleanup();
+        return false;
+    }
+    return true;
+}
+
+bool Tls13Cipher::derive_and_install_key() noexcept {
+    uint8_t key[32]{};
+    if (!tls13_hkdf_expand_label_stack(md, secret, hash_len, "key", 3, key, key_len) ||
+        !tls13_hkdf_expand_label_stack(md, secret, hash_len, "iv", 2, iv, 12)) {
+        OPENSSL_cleanse(key, sizeof key);
+        return false;
+    }
+    if (active) {
+        EVP_AEAD_CTX_cleanup(&ctx);
+        active = false;
+    }
+    const bool ok = EVP_AEAD_CTX_init(&ctx, aead, key, key_len, 16, nullptr) == 1;
+    OPENSSL_cleanse(key, sizeof key);
+    if (!ok) return false;
+    std::memcpy(&iv_lo, iv, 4);
+    std::memcpy(&iv_hi, iv + 4, 8);
+    active = true;
+    return true;
+}
+
+bool Tls13Cipher::advance_key_update() noexcept {
+    if (!active) return false;
+    uint8_t next[EVP_MAX_MD_SIZE]{};
+    if (!tls13_hkdf_expand_label_stack(md, secret, hash_len, "traffic upd", 11, next,
+                                       hash_len)) {
+        OPENSSL_cleanse(next, sizeof next);
+        return false;
+    }
+    std::memcpy(secret, next, hash_len);
+    OPENSSL_cleanse(next, sizeof next);
+    seq = 0;
+    return derive_and_install_key();
+}
+
+void Tls13Cipher::cleanup() noexcept {
+    if (active) {
+        EVP_AEAD_CTX_cleanup(&ctx);
+        active = false;
+    }
+    OPENSSL_cleanse(secret, sizeof secret);
+    OPENSSL_cleanse(iv, sizeof iv);
+    iv_lo = 0;
+    iv_hi = 0;
+    seq = 0;
+}
+
+void Tls13Cipher::make_nonce(uint64_t s, uint8_t out[12]) const noexcept {
+    std::memcpy(out, &iv_lo, 4);
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    const uint64_t hi = iv_hi ^ __builtin_bswap64(s);
+    std::memcpy(out + 4, &hi, 8);
+#else
+    for (int i = 0; i < 8; ++i) {
+        out[4 + i] = iv[4 + i] ^ static_cast<uint8_t>(s >> (56 - i * 8));
+    }
+#endif
+}
+
+size_t Tls13Cipher::seal_record(uint8_t* __restrict dst, uint8_t content_type,
+                                const uint8_t* __restrict payload, size_t len) noexcept {
+    if (!active || len > kMaxTlsPlain || seq == UINT64_MAX) return 0;
+    const size_t sealed_len = len + 1 + 16;
+    dst[0] = 23;
+    dst[1] = 0x03;
+    dst[2] = 0x03;
+    dst[3] = static_cast<uint8_t>((sealed_len >> 8) & 0xFF);
+    dst[4] = static_cast<uint8_t>(sealed_len & 0xFF);
+
+    uint8_t nonce[12];
+    make_nonce(seq, nonce);
+    size_t extra_len = 0;
+    if (EVP_AEAD_CTX_seal_scatter(&ctx, dst + 5, dst + 5 + len, &extra_len, 17, nonce, 12,
+                                  payload, len, &content_type, 1, dst, 5) != 1 ||
+        extra_len != 17) {
+        return 0;
+    }
+    ++seq;
+    return 5 + sealed_len;
+}
+
+bool Tls13Cipher::open_record_inplace(uint8_t* __restrict rec, size_t rec_len,
+                                      uint8_t& content_type, size_t& out_plain_len) noexcept {
+    if (!active || rec_len < 5 + 17 || seq == UINT64_MAX) return false;
+    const size_t sealed_len = rec_len - 5;
+    if (sealed_len > 16640) return false;
+    const size_t inner_len = sealed_len - 16;
+    uint8_t nonce[12];
+    make_nonce(seq, nonce);
+    uint8_t* pt = rec + 5;
+    if (EVP_AEAD_CTX_open_gather(&ctx, pt, nonce, 12, pt, inner_len, pt + inner_len, 16,
+                                 rec, 5) != 1) {
+        return false;
+    }
+    ++seq;
+    size_t pos = inner_len;
+    if (pt[pos - 1] != 0) [[likely]] {
+        content_type = pt[pos - 1];
+        out_plain_len = pos - 1;
+        return true;
+    }
+    while (pos > 0 && pt[pos - 1] == 0) {
+        --pos;
+    }
+    if (pos == 0) return false;
+    content_type = pt[pos - 1];
+    out_plain_len = pos - 1;
+    return true;
+}
+
 // ----------------------------------------------------------- TlsTransport ---
 
 TlsTransport::TlsTransport(int fd, SSL* ssl, BIO* rbio, BIO* wbio, SSL_CTX* owned_ctx)
@@ -1067,6 +1234,8 @@ TlsTransport::TlsTransport(int fd, SSL* ssl, BIO* rbio, BIO* wbio, SSL_CTX* owne
 
 TlsTransport::~TlsTransport() {
     close();
+    rx_tls13_.cleanup();
+    tx_tls13_.cleanup();
     {
         std::lock_guard<std::mutex> lock(ssl_mutex_);
         if (ssl_) {
@@ -1086,18 +1255,54 @@ TlsTransport::~TlsTransport() {
     }
 }
 
-bool TlsTransport::flush_wbio_locked(std::vector<uint8_t>& out, size_t& out_len) {
+bool TlsTransport::flush_wbio_locked(AlignedRawBuf& out, size_t& out_len) {
     out_len = 0;
     size_t pending = ::BIO_ctrl_pending(wbio_);
     if (pending == 0) return true;
-    if (out.size() < pending) {
-        out.resize(pending);
-    }
+    out.ensure_capacity(pending);
     int got = ::BIO_read(wbio_, out.data(), static_cast<int>(pending));
     if (got <= 0) {
         return false;
     }
     out_len = static_cast<size_t>(got);
+    return true;
+}
+
+bool TlsTransport::try_enable_direct_tls13(bool is_server) {
+    if (!ssl_ || SSL_version(ssl_) != TLS1_3_VERSION) return false;
+    if (::BIO_ctrl_pending(wbio_) != 0 || SSL_pending(ssl_) != 0) return false;
+    const SSL_CIPHER* cipher = SSL_get_current_cipher(ssl_);
+    const uint16_t suite_id = cipher ? SSL_CIPHER_get_protocol_id(cipher) : 0;
+    if (suite_id != 0x1301 && suite_id != 0x1302 && suite_id != 0x1303) return false;
+
+    bssl::Span<const uint8_t> rsec;
+    bssl::Span<const uint8_t> wsec;
+    if (!bssl::SSL_get_traffic_secrets(ssl_, &rsec, &wsec)) return false;
+
+    const uint64_t rseq = SSL_get_read_sequence(ssl_);
+    const uint64_t wseq = SSL_get_write_sequence(ssl_);
+    if (!rx_tls13_.init(suite_id, rsec.data(), rsec.size(), rseq) ||
+        !tx_tls13_.init(suite_id, wsec.data(), wsec.size(), wseq)) {
+        rx_tls13_.cleanup();
+        tx_tls13_.cleanup();
+        return false;
+    }
+
+    const uint8_t* leftover = nullptr;
+    size_t leftover_len = 0;
+    if (::BIO_mem_contents(rbio_, &leftover, &leftover_len) == 1 && leftover_len > 0) {
+        rx_wire_.ensure_capacity(std::max<size_t>(65664, leftover_len));
+        std::memcpy(rx_wire_.data(), leftover, leftover_len);
+        rx_wire_pos_ = 0;
+        rx_wire_len_ = leftover_len;
+    }
+
+    is_server_ = is_server;
+    direct_tls13_ = true;
+    SSL_free(ssl_);
+    ssl_ = nullptr;
+    rbio_ = nullptr;
+    wbio_ = nullptr;
     return true;
 }
 
@@ -1116,14 +1321,23 @@ bool TlsTransport::run_handshake(bool is_server) {
             {
                 std::lock_guard<std::mutex> slock(ssl_mutex_);
                 rc = is_server ? SSL_accept(ssl_) : SSL_connect(ssl_);
+                if (rc == 1 && is_server && SSL_version(ssl_) == TLS1_3_VERSION) {
+                    // Flush deferred post-handshake NewSessionTicket records into wbio_
+                    // before switching to direct TLS 1.3 record AEAD and freeing SSL*.
+                    SSL_write(ssl_, nullptr, 0);
+                }
                 if (rc != 1) err = SSL_get_error(ssl_, rc);
-                if (!flush_wbio_locked(tx_sealed_, send_len)) return false;
+                if (!flush_wbio_locked(tx_wire_, send_len)) return false;
             }
-            if (send_len > 0 && !fd_write_all(fd_, tx_sealed_.data(), send_len)) {
+            if (send_len > 0 && !fd_write_all(fd_, tx_wire_.data(), send_len)) {
                 return false;
             }
+            if (rc == 1) {
+                std::lock_guard<std::mutex> slock(ssl_mutex_);
+                try_enable_direct_tls13(is_server);
+                return true;
+            }
         }
-        if (rc == 1) return true;
 
         if (err == SSL_ERROR_WANT_READ) {
             ssize_t n = fd_read_some_deadline(fd_, raw, sizeof raw, deadline);
@@ -1259,8 +1473,207 @@ std::shared_ptr<TlsTransport> TlsTransport::connect_client(int fd,
     return transport;
 }
 
+bool TlsTransport::handle_tls13_alert(const uint8_t* data, size_t len, ssize_t& result) {
+    if (len != 2 || !hs_buf_.empty()) {
+        result = -1;
+        return true;
+    }
+    const uint8_t level = data[0];
+    const uint8_t desc = data[1];
+    if (level == 1 && desc == 0) {  // warning close_notify
+        result = 0;
+        return true;
+    }
+    if (level == 1 && desc == 90) {  // warning user_canceled (RFC 8446 interop)
+        if (++consec_warnings_ > 4) {
+            result = -1;
+            return true;
+        }
+        return false;
+    }
+    result = -1;
+    return true;
+}
+
+bool TlsTransport::handle_tls13_handshake_bytes(const uint8_t* data, size_t len) {
+    if (len == 0 || hs_buf_.size() + len > 65536) return false;
+    hs_buf_.insert(hs_buf_.end(), data, data + len);
+
+    while (hs_buf_.size() >= 4) {
+        const uint8_t msg_type = hs_buf_[0];
+        const size_t msg_len =
+            (size_t(hs_buf_[1]) << 16) | (size_t(hs_buf_[2]) << 8) | size_t(hs_buf_[3]);
+        if (msg_len > 65532) return false;
+        const size_t total = 4 + msg_len;
+        if (hs_buf_.size() < total) break;
+        const uint8_t* body = hs_buf_.data() + 4;
+
+        if (msg_type == 4) {  // NewSessionTicket (client-only)
+            if (is_server_ || msg_len < 9) return false;
+            size_t p = 8;  // lifetime(4) + age_add(4)
+            const size_t nonce_len = body[p++];
+            if (p + nonce_len + 2 > msg_len) return false;
+            p += nonce_len;
+            const size_t ticket_len = (size_t(body[p]) << 8) | body[p + 1];
+            p += 2;
+            if (p + ticket_len + 2 > msg_len) return false;
+            p += ticket_len;
+            const size_t ext_len = (size_t(body[p]) << 8) | body[p + 1];
+            p += 2;
+            if (p + ext_len != msg_len) return false;
+            hs_buf_.erase(hs_buf_.begin(), hs_buf_.begin() + static_cast<long>(total));
+            continue;
+        }
+
+        if (msg_type == 24) {  // KeyUpdate (RFC 8446 §4.6.3)
+            if (msg_len != 1 || hs_buf_.size() != total) return false;
+            const uint8_t flag = body[0];
+            if (flag != 0 && flag != 1) return false;
+            hs_buf_.clear();
+            if (++consec_key_updates_ > 32) return false;
+            if (!rx_tls13_.advance_key_update()) return false;
+            if (flag == 1) {  // SSL_KEY_UPDATE_REQUESTED
+                std::lock_guard<std::mutex> wlock(write_mutex_);
+                if (closed_.load(std::memory_order_acquire)) return false;
+                if (!flush_cork_locked()) {
+                    close();
+                    return false;
+                }
+                static constexpr uint8_t kReply[5] = {24, 0, 0, 1, 0};
+                uint8_t rec[5 + 5 + 1 + 16];
+                const size_t rec_len = tx_tls13_.seal_record(rec, 22, kReply, sizeof kReply);
+                if (rec_len == 0 || !tx_tls13_.advance_key_update() ||
+                    !fd_write_all(fd_, rec, rec_len)) {
+                    close();
+                    return false;
+                }
+                note_io_activity();
+            }
+            return true;
+        }
+
+        return false;
+    }
+    return true;
+}
+
+ssize_t TlsTransport::read_some_tls13(uint8_t* buf, size_t cap) {
+    if (plain_pos_ < plain_end_) {
+        const size_t n = std::min(cap, plain_end_ - plain_pos_);
+        std::memcpy(buf, rx_wire_.data() + plain_pos_, n);
+        plain_pos_ += n;
+        if (plain_pos_ == plain_end_) plain_pos_ = plain_end_ = 0;
+        return static_cast<ssize_t>(n);
+    }
+
+    for (;;) {
+        if (closed_.load(std::memory_order_acquire)) return 0;
+
+        while (rx_wire_len_ - rx_wire_pos_ >= 5) {
+            uint8_t* rec = rx_wire_.data() + rx_wire_pos_;
+            const size_t avail = rx_wire_len_ - rx_wire_pos_;
+            const uint8_t outer_type = rec[0];
+            const size_t body_len = (size_t(rec[3]) << 8) | size_t(rec[4]);
+            if (outer_type == 20 && rec[1] == 0x03 && rec[2] == 0x03 && body_len == 1) {
+                if (avail < 6) break;
+                if (rec[5] != 0x01) return -1;
+                rx_wire_pos_ += 6;
+                continue;
+            }
+            if (outer_type != 23 || rec[1] != 0x03 || rec[2] != 0x03 || body_len < 17 ||
+                body_len > 16640) {
+                return -1;
+            }
+            const size_t rec_len = 5 + body_len;
+            if (avail < rec_len) break;
+
+            uint8_t inner_ct = 0;
+            size_t plain_len = 0;
+            if (!rx_tls13_.open_record_inplace(rec, rec_len, inner_ct, plain_len)) {
+                return -1;
+            }
+            rx_wire_pos_ += rec_len;
+
+            if (inner_ct == 23) {  // ApplicationData
+                if (plain_len == 0) continue;
+                consec_warnings_ = 0;
+                consec_key_updates_ = 0;
+                const size_t n = std::min(cap, plain_len);
+                std::memcpy(buf, rec + 5, n);
+                if (n < plain_len) {
+                    plain_pos_ = static_cast<size_t>((rec + 5 + n) - rx_wire_.data());
+                    plain_end_ = static_cast<size_t>((rec + 5 + plain_len) - rx_wire_.data());
+                }
+                return static_cast<ssize_t>(n);
+            }
+            if (inner_ct == 21) {  // Alert
+                ssize_t res = 0;
+                if (handle_tls13_alert(rec + 5, plain_len, res)) return res;
+                continue;
+            }
+            if (inner_ct == 22) {  // Handshake
+                if (!handle_tls13_handshake_bytes(rec + 5, plain_len)) return -1;
+                continue;
+            }
+            return -1;
+        }
+
+        const size_t rem = rx_wire_len_ - rx_wire_pos_;
+        if (rx_wire_pos_ > 0) {
+            if (rem > 0) std::memmove(rx_wire_.data(), rx_wire_.data() + rx_wire_pos_, rem);
+            rx_wire_pos_ = 0;
+            rx_wire_len_ = rem;
+        }
+        const size_t want_cap = std::max<size_t>(kTransportRxBufSize + 16645, rem + 16645);
+        rx_wire_.ensure_capacity(want_cap, rem);
+        ssize_t got = fd_read_some(fd_, rx_wire_.data() + rx_wire_len_,
+                                   rx_wire_.capacity() - rx_wire_len_);
+        if (got == 0) {
+            return (rx_wire_len_ == 0 && hs_buf_.empty()) ? 0 : -1;
+        }
+        if (got < 0) {
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && should_retry_idle_eagain()) {
+                continue;
+            }
+            return -1;
+        }
+        note_io_activity();
+        rx_wire_len_ += static_cast<size_t>(got);
+    }
+}
+
+bool TlsTransport::write_locked_tls13(const uint8_t* data, size_t len) {
+    if (closed_.load(std::memory_order_acquire)) return false;
+    constexpr size_t kMaxRecWire = 5 + kMaxTlsPlain + 1 + 16;
+    const size_t max_batch = std::min<size_t>(kMaxBatchRecords, 1 + (len - 1) / kMaxTlsPlain);
+    tx_wire_.ensure_capacity(max_batch * kMaxRecWire);
+
+    size_t offset = 0;
+    while (offset < len) {
+        size_t used = 0;
+        for (size_t i = 0; i < kMaxBatchRecords && offset < len; ++i) {
+            const size_t chunk = std::min<size_t>(kMaxTlsPlain, len - offset);
+            const size_t n =
+                tx_tls13_.seal_record(tx_wire_.data() + used, 23, data + offset, chunk);
+            if (n == 0) {
+                close();
+                return false;
+            }
+            used += n;
+            offset += chunk;
+        }
+        if (!fd_write_all(fd_, tx_wire_.data(), used)) {
+            close();
+            return false;
+        }
+    }
+    return true;
+}
+
 ssize_t TlsTransport::read_some(uint8_t* buf, size_t cap) {
     if (cap == 0) return 0;
+    if (direct_tls13_) return read_some_tls13(buf, cap);
+
     const int capped = static_cast<int>(std::min<size_t>(cap, 1 << 20));
     uint8_t raw[32 * 1024];
 
@@ -1285,9 +1698,9 @@ ssize_t TlsTransport::read_some(uint8_t* buf, size_t cap) {
             size_t control_len = 0;
             {
                 std::lock_guard<std::mutex> slock(ssl_mutex_);
-                if (ssl_) flush_wbio_locked(tx_sealed_, control_len);
+                if (ssl_) flush_wbio_locked(tx_wire_, control_len);
             }
-            if (control_len > 0 && !fd_write_all(fd_, tx_sealed_.data(), control_len)) {
+            if (control_len > 0 && !fd_write_all(fd_, tx_wire_.data(), control_len)) {
                 close();
                 return -1;
             }
@@ -1321,6 +1734,7 @@ ssize_t TlsTransport::read_some(uint8_t* buf, size_t cap) {
 
 bool TlsTransport::write_locked(const uint8_t* data, size_t len) {
     if (closed_.load(std::memory_order_acquire)) return false;
+    if (direct_tls13_) return write_locked_tls13(data, len);
 
     size_t offset = 0;
     while (offset < len) {
@@ -1335,9 +1749,9 @@ bool TlsTransport::write_locked(const uint8_t* data, size_t len) {
                 return false;
             }
             offset += static_cast<size_t>(w);
-            if (!flush_wbio_locked(tx_sealed_, sealed_len)) return false;
+            if (!flush_wbio_locked(tx_wire_, sealed_len)) return false;
         }
-        if (sealed_len > 0 && !fd_write_all(fd_, tx_sealed_.data(), sealed_len)) {
+        if (sealed_len > 0 && !fd_write_all(fd_, tx_wire_.data(), sealed_len)) {
             close();
             return false;
         }
