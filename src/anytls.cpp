@@ -1,6 +1,7 @@
 #include "anytls.hpp"
 #include "kerlico/core/socket_tune.hpp"
 
+#include "relay_reactor.hpp"
 #include "shadowtls.hpp"
 #include "wire.hpp"
 
@@ -14,7 +15,9 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -131,15 +134,199 @@ private:
     size_t size_{0};
 };
 
+int anytls_send_flags() noexcept {
+#ifdef MSG_NOSIGNAL
+    return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
+}
+
+struct ServerStreamEntry;
+
+struct AnyTlsSessionTable {
+    std::mutex mutex;
+    bool closing{false};
+    std::unordered_map<uint32_t, std::shared_ptr<ServerStreamEntry>> streams;
+};
+
+void erase_stream_if_same(const std::weak_ptr<AnyTlsSessionTable>& weak_table,
+                          const std::weak_ptr<ServerStreamEntry>& weak_entry, uint32_t sid) {
+    auto tbl = weak_table.lock();
+    auto entry = weak_entry.lock();
+    if (!tbl || !entry) return;
+    std::lock_guard<std::mutex> lock(tbl->mutex);
+    auto it = tbl->streams.find(sid);
+    if (it != tbl->streams.end() && it->second == entry) {
+        tbl->streams.erase(it);
+    }
+}
+
+void erase_udp_leg_if_same(const std::weak_ptr<ServerStreamEntry>& weak_entry,
+                           const std::string& host_lower, uint16_t port,
+                           const void* leg_ptr);
+
 // ------------------------- Server-side TCP Stream ---------------------------
 
-class AnyTlsTcpStream final : public InboundStream {
+class AnyTlsTcpStream final : public InboundStream,
+                              public AnyTlsRelayReactor::Flow,
+                              public std::enable_shared_from_this<AnyTlsTcpStream> {
 public:
     AnyTlsTcpStream(uint32_t stream_id, std::shared_ptr<TransportIo> transport,
+                    std::shared_ptr<AnyTlsRelayReactor> reactor,
+                    std::weak_ptr<AnyTlsSessionTable> table,
+                    std::weak_ptr<ServerStreamEntry> entry,
                     bool expect_synack = false)
         : stream_id_(stream_id),
           transport_(std::move(transport)),
+          reactor_(std::move(reactor)),
+          table_(std::move(table)),
+          entry_(std::move(entry)),
           expect_synack_(expect_synack) {}
+
+    bool is_adopted() const noexcept { return adopted_.load(std::memory_order_acquire); }
+
+    bool try_adopt_native_tcp_fd(int target_fd, const TrafficCounters& counters,
+                                 int idle_timeout_sec,
+                                 const uint8_t* initial_uplink = nullptr,
+                                 size_t initial_uplink_len = 0) override {
+        if (target_fd < 0 || !reactor_) return false;
+        auto tbl = table_.lock();
+        auto entry = entry_.lock();
+        if (!tbl || !entry) return false;
+
+        // Pre-initialize the shard before mutating socket flags or sending bytes.
+        AnyTlsRelayReactor::Shard* shard = nullptr;
+        try {
+            shard = &reactor_->shard(tbl.get());
+        } catch (...) {
+            return false;
+        }
+
+        // Lock hierarchy: tbl->mutex -> mutex_ -> Shard::mu_.
+        // Keeping tbl->mutex across shard->add guarantees teardown's
+        // close_owner_sync sees every adopted stream without a race.
+        bool send_fin_after = false;
+        bool adopted_dead = false;
+        {
+            std::lock_guard<std::mutex> tlock(tbl->mutex);
+            if (tbl->closing) return false;
+            auto it = tbl->streams.find(stream_id_);
+            if (it == tbl->streams.end() || it->second != entry) return false;
+
+            const int orig_flags = ::fcntl(target_fd, F_GETFL, 0);
+            if (orig_flags < 0) return false;
+
+            std::lock_guard<std::mutex> slock(mutex_);
+            if (local_closed_ || adopted_.load(std::memory_order_relaxed)) return false;
+
+            if (::fcntl(target_fd, F_SETFL, orig_flags | O_NONBLOCK) != 0) return false;
+
+            bool any_sent = false;
+            size_t total_sent = 0;
+            bool hard_err = false;
+            auto send_nb = [&](const uint8_t* data, size_t len) -> size_t {
+                size_t sent = 0;
+                while (sent < len) {
+                    ssize_t n = ::send(target_fd, data + sent, len - sent,
+                                       anytls_send_flags() | MSG_DONTWAIT);
+                    if (n > 0) {
+                        sent += static_cast<size_t>(n);
+                        total_sent += static_cast<size_t>(n);
+                        any_sent = true;
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                    hard_err = true;
+                    break;
+                }
+                return sent;
+            };
+
+            size_t init_sent = 0;
+            if (initial_uplink && initial_uplink_len > 0) {
+                init_sent = send_nb(initial_uplink, initial_uplink_len);
+                if (hard_err && !any_sent) {
+                    ::fcntl(target_fd, F_SETFL, orig_flags);
+                    return false;
+                }
+                if (init_sent < initial_uplink_len && !hard_err) {
+                    uplink_spill_.append(initial_uplink + init_sent,
+                                         initial_uplink_len - init_sent);
+                }
+            }
+
+            if (!hard_err && !ring_.empty()) {
+                uint8_t tmp[16384];
+                if (uplink_spill_.empty()) {
+                    while (!ring_.empty() && !hard_err) {
+                        const size_t n = ring_.pop(tmp, sizeof tmp);
+                        const size_t sent = send_nb(tmp, n);
+                        if (sent < n && !hard_err) {
+                            uplink_spill_.append(tmp + sent, n - sent);
+                            break;
+                        }
+                    }
+                }
+                while (!hard_err && !ring_.empty()) {
+                    const size_t n = ring_.pop(tmp, sizeof tmp);
+                    uplink_spill_.append(tmp, n);
+                }
+            }
+
+            counters_.handles = counters;
+            if (total_sent > 0) {
+                counters_.add_up(total_sent);
+            }
+            ring_.clear_and_release();
+
+            if (hard_err) {
+                // At least one byte was sent; claim ownership and close without replay.
+                uplink_spill_.clear();
+                ::close(target_fd);
+                target_fd_ = -1;
+                downlink_eof_ = true;
+                adopted_.store(true, std::memory_order_release);
+                if (!fin_sent_) {
+                    fin_sent_ = true;
+                    send_fin_after = true;
+                }
+                adopted_dead = true;
+                if (it->second == entry) tbl->streams.erase(it);
+            } else {
+                if (remote_eof_ && uplink_spill_.empty()) {
+                    ::shutdown(target_fd, SHUT_WR);
+                    shut_wr_sent_ = true;
+                }
+                target_fd_ = target_fd;
+                shard_ = shard;
+                idle_timeout_sec_ = (idle_timeout_sec > 0) ? idle_timeout_sec : 300;
+                last_io_sec_.store(AnyTlsRelayReactor::now_sec(), std::memory_order_relaxed);
+                const bool want_write = !uplink_spill_.empty();
+                try {
+                    reg_id_ = shard->add(tbl.get(), target_fd_, shared_from_this(), want_write);
+                    adopted_.store(true, std::memory_order_release);
+                } catch (...) {
+                    uplink_spill_.clear();
+                    ::close(target_fd);
+                    target_fd_ = -1;
+                    downlink_eof_ = true;
+                    adopted_.store(true, std::memory_order_release);
+                    if (!fin_sent_) {
+                        fin_sent_ = true;
+                        send_fin_after = true;
+                    }
+                    adopted_dead = true;
+                    if (it->second == entry) tbl->streams.erase(it);
+                }
+            }
+        }
+        if (adopted_dead && send_fin_after) {
+            transport_->send_frame(CmdFin, stream_id_, nullptr, 0);
+        }
+        return true;
+    }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
@@ -221,73 +408,380 @@ public:
 
     // Non-blocking push so the single Mux session reader thread never stalls
     // behind a slow substream. Returns false if the substream exceeds its
-    // hard cap, allowing the session loop to reset only this offending stream.
+    // hard cap or the adopted socket fails, resetting only this stream.
     bool try_push(const uint8_t* data, size_t len) {
         if (len == 0) return true;
+        bool arm_write = false;
+        bool notify_cv = false;
+        uint64_t reg = 0;
+        AnyTlsRelayReactor::Shard* shard = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (local_closed_ || remote_eof_) return true;
-            if (len > ring_.free_space()) {
-                return false;
+            if (!adopted_.load(std::memory_order_relaxed)) {
+                if (len > ring_.free_space()) {
+                    return false;
+                }
+                ring_.push_up_to(data, len);
+                notify_cv = true;
+            } else {
+                if (target_fd_ < 0 || (downlink_eof_ && shut_wr_sent_)) return true;
+                if (uplink_spill_.empty()) {
+                    size_t sent = 0;
+                    while (sent < len) {
+                        ssize_t n = ::send(target_fd_, data + sent, len - sent,
+                                           anytls_send_flags() | MSG_DONTWAIT);
+                        if (n > 0) {
+                            sent += static_cast<size_t>(n);
+                            counters_.add_up(static_cast<size_t>(n));
+                            continue;
+                        }
+                        if (n < 0 && errno == EINTR) continue;
+                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                        ::shutdown(target_fd_, SHUT_RDWR);
+                        return false;
+                    }
+                    if (sent > 0) {
+                        last_io_sec_.store(AnyTlsRelayReactor::now_sec(),
+                                           std::memory_order_relaxed);
+                    }
+                    if (sent < len) {
+                        const size_t rem = len - sent;
+                        if (rem > kStreamRxLimit) return false;
+                        uplink_spill_.append(data + sent, rem);
+                        arm_write = true;
+                        reg = reg_id_;
+                        shard = shard_;
+                    }
+                } else {
+                    if (uplink_spill_.size() + len > kStreamRxLimit) return false;
+                    uplink_spill_.append(data, len);
+                }
             }
-            ring_.push_up_to(data, len);
         }
-        data_cv_.notify_all();
+        if (arm_write && shard && reg != 0) {
+            shard->enable_write(reg);
+        }
+        if (notify_cv) {
+            data_cv_.notify_all();
+        }
         return true;
     }
 
     // Peer sent CmdFin or session ended: remaining queued bytes can still be drained,
     // and we must NOT send a reply CmdFin.
     void close_from_peer() {
+        bool notify_cv = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             remote_eof_ = true;
+            if (adopted_.load(std::memory_order_relaxed)) {
+                if (target_fd_ >= 0 && uplink_spill_.empty() && !shut_wr_sent_) {
+                    ::shutdown(target_fd_, SHUT_WR);
+                    shut_wr_sent_ = true;
+                }
+            } else {
+                notify_cv = true;
+            }
         }
-        data_cv_.notify_all();
+        if (notify_cv) {
+            data_cv_.notify_all();
+        }
     }
 
     // Local outbound flow finished or substream overflowed: returns true if we
     // should emit CmdFin to peer.
     bool close_locally() {
         bool should_send_fin = false;
+        bool retire_reactor = false;
+        uint64_t reg = 0;
+        AnyTlsRelayReactor::Shard* shard = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!local_closed_) {
                 local_closed_ = true;
-                should_send_fin = true;
+                if (!fin_sent_) {
+                    fin_sent_ = true;
+                    should_send_fin = true;
+                }
             }
             ring_.clear_and_release();
+            uplink_spill_.clear();
+            if (adopted_.load(std::memory_order_relaxed) && target_fd_ >= 0 && shard_ &&
+                reg_id_ != 0) {
+                ::shutdown(target_fd_, SHUT_RDWR);
+                retire_reactor = true;
+                reg = reg_id_;
+                shard = shard_;
+            }
         }
         data_cv_.notify_all();
+        if (retire_reactor) {
+            shard->update_interest(reg, AnyTlsRelayReactor::kRetire);
+        }
         return should_send_fin;
+    }
+
+    // AnyTlsRelayReactor::Flow (runs strictly on the pinned shard thread).
+    int on_event(int events, int64_t available, int64_t now_sec,
+                 AlignedRawBuf& scratch, AnyTlsRelayReactor::CorkList& dirty) override {
+        (void)scratch;
+        using R = AnyTlsRelayReactor;
+        int fd = -1;
+        bool flush_err = false;
+        bool emit_fin_now = false;
+        bool read_now = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (local_closed_ || target_fd_ < 0) return R::kRetire;
+            fd = target_fd_;
+
+            if ((events & R::kEvWrite) && !uplink_spill_.empty()) {
+                struct iovec iov[2];
+                while (!uplink_spill_.empty()) {
+                    const int niov = uplink_spill_.readable_iov(iov);
+                    if (niov == 0) break;
+                    msghdr msg{};
+                    msg.msg_iov = iov;
+                    msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(niov);
+                    ssize_t n = ::sendmsg(fd, &msg, anytls_send_flags() | MSG_DONTWAIT);
+                    if (n > 0) {
+                        uplink_spill_.consume(static_cast<size_t>(n));
+                        counters_.add_up(static_cast<size_t>(n));
+                        last_io_sec_.store(now_sec, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                    flush_err = true;
+                    break;
+                }
+            }
+            if (flush_err) {
+                downlink_eof_ = true;
+                uplink_spill_.clear();
+                if (!fin_sent_) {
+                    fin_sent_ = true;
+                    emit_fin_now = true;
+                }
+            } else if (uplink_spill_.empty() && remote_eof_ && !shut_wr_sent_) {
+                ::shutdown(fd, SHUT_WR);
+                shut_wr_sent_ = true;
+            }
+            read_now = !downlink_eof_ && ((events & (R::kEvRead | R::kEvErr)) != 0);
+        }
+
+        if (read_now) {
+            int64_t avail = (events & R::kEvRead) ? available : -1;
+            bool got_eof = false;
+            bool cork_failed = false;
+            size_t total = 0;
+            while (total < 65536) {
+                size_t got = 0;
+                bool added_dirty = false;
+                if (!transport_->cork_recv_tcp(stream_id_, fd, avail, got, got_eof,
+                                               added_dirty)) {
+                    transport_->close();
+                    cork_failed = true;
+                    break;
+                }
+                if (added_dirty) {
+                    R::mark_cork_dirty(dirty, transport_);
+                }
+                if (got > 0) {
+                    total += got;
+                    counters_.add_down(got);
+                    last_io_sec_.store(now_sec, std::memory_order_relaxed);
+                }
+                if (got_eof || got == 0) break;
+                if (avail >= 0 && avail <= 0) break;
+            }
+            if (cork_failed) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                downlink_eof_ = true;
+                return R::kRetire;
+            }
+            if (got_eof) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                downlink_eof_ = true;
+                if (!fin_sent_) {
+                    fin_sent_ = true;
+                    emit_fin_now = true;
+                }
+            }
+        }
+
+        if (emit_fin_now) {
+            erase_stream_if_same(table_, entry_, stream_id_);
+            transport_->send_frame(CmdFin, stream_id_, nullptr, 0);
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool want_read = !downlink_eof_;
+        const bool want_write = !uplink_spill_.empty();
+        if (local_closed_ || (!want_read && !want_write)) return R::kRetire;
+        return (want_read ? R::kEvRead : 0) | (want_write ? R::kEvWrite : 0);
+    }
+
+    bool expired(int64_t now_sec) const override {
+        return (now_sec - last_io_sec_.load(std::memory_order_relaxed)) >= idle_timeout_sec_;
+    }
+
+    void retire(bool send_fin) override {
+        int fd = -1;
+        bool emit_fin = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            fd = target_fd_;
+            target_fd_ = -1;
+            uplink_spill_.clear();
+            uplink_spill_.trim_if_empty(0);
+            if (send_fin && !fin_sent_) {
+                fin_sent_ = true;
+                emit_fin = true;
+            }
+        }
+        if (fd >= 0) ::close(fd);
+        erase_stream_if_same(table_, entry_, stream_id_);
+        if (emit_fin) {
+            transport_->send_frame(CmdFin, stream_id_, nullptr, 0);
+        }
     }
 
 private:
     uint32_t stream_id_;
     std::shared_ptr<TransportIo> transport_;
+    std::shared_ptr<AnyTlsRelayReactor> reactor_;
+    std::weak_ptr<AnyTlsSessionTable> table_;
+    std::weak_ptr<ServerStreamEntry> entry_;
     bool expect_synack_{false};
     std::atomic<bool> synack_sent_{false};
+    std::atomic<bool> adopted_{false};
+    std::atomic<int64_t> last_io_sec_{AnyTlsRelayReactor::now_sec()};
+    int idle_timeout_sec_{300};
+    AnyTlsTrafficCounters counters_;
+    AnyTlsRelayReactor::Shard* shard_{nullptr};
+    uint64_t reg_id_{0};
+    int target_fd_{-1};
     std::mutex mutex_;
     std::condition_variable data_cv_;
     BoundedByteRing ring_{kStreamRxLimit};
+    ContiguousByteRing uplink_spill_;
     bool remote_eof_{false};
     bool local_closed_{false};
     bool down_closed_{false};
+    bool downlink_eof_{false};
+    bool shut_wr_sent_{false};
+    bool fin_sent_{false};
 };
 
 // ------------------------- Server-side UoT UDP Leg --------------------------
 
-class AnyTlsUdpLegStream final : public InboundStream {
+class AnyTlsUdpLegStream final : public InboundStream,
+                                 public AnyTlsRelayReactor::Flow,
+                                 public std::enable_shared_from_this<AnyTlsUdpLegStream> {
 public:
     AnyTlsUdpLegStream(uint32_t stream_id, std::shared_ptr<TransportIo> transport,
-                       std::string target_host, uint16_t target_port, bool is_connect)
+                       std::shared_ptr<AnyTlsRelayReactor> reactor,
+                       std::weak_ptr<AnyTlsSessionTable> table,
+                       std::weak_ptr<ServerStreamEntry> entry,
+                       std::string target_host, std::string host_lower,
+                       uint16_t target_port, bool is_connect)
         : stream_id_(stream_id),
           transport_(std::move(transport)),
+          reactor_(std::move(reactor)),
+          table_(std::move(table)),
+          entry_(std::move(entry)),
+          host_lower_(std::move(host_lower)),
+          target_port_(target_port),
           is_connect_(is_connect) {
         if (!is_connect_) {
             addr_valid_ = encode_target_addr(target_host, target_port, AddrFamily::Uot,
                                              encoded_addr_);
         }
+    }
+
+    bool is_adopted() const noexcept { return adopted_.load(std::memory_order_acquire); }
+
+    bool try_adopt_native_udp_fd(int target_fd, const TrafficCounters& counters,
+                                 int idle_timeout_sec,
+                                 const uint8_t* initial_datagram = nullptr,
+                                 size_t initial_datagram_len = 0) override {
+        if (target_fd < 0 || !addr_valid_ || !reactor_) return false;
+        auto tbl = table_.lock();
+        auto entry = entry_.lock();
+        if (!tbl || !entry) return false;
+
+        AnyTlsRelayReactor::Shard* shard = nullptr;
+        try {
+            shard = &reactor_->shard(tbl.get());
+        } catch (...) {
+            return false;
+        }
+
+        // Lock hierarchy: tbl->mutex -> mutex_ -> Shard::mu_.
+        std::lock_guard<std::mutex> tlock(tbl->mutex);
+        if (tbl->closing) return false;
+        auto it = tbl->streams.find(stream_id_);
+        if (it == tbl->streams.end() || it->second != entry) return false;
+
+        const int orig_flags = ::fcntl(target_fd, F_GETFL, 0);
+        if (orig_flags < 0) return false;
+
+        std::lock_guard<std::mutex> slock(mutex_);
+        if (closed_ || adopted_.load(std::memory_order_relaxed)) return false;
+
+        if (::fcntl(target_fd, F_SETFL, orig_flags | O_NONBLOCK) != 0) return false;
+        int buf_sz = 1 << 20;
+        ::setsockopt(target_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
+        ::setsockopt(target_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
+
+        counters_.handles = counters;
+        bool any_sent = false;
+        bool hard_err = false;
+        auto send_dgram = [&](const uint8_t* data, size_t len) {
+            if (len == 0) return;
+            ssize_t n;
+            do {
+                n = ::send(target_fd, data, len, anytls_send_flags() | MSG_DONTWAIT);
+            } while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                any_sent = true;
+                counters_.add_up(static_cast<size_t>(n));
+            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                hard_err = true;
+            }
+        };
+
+        if (initial_datagram && initial_datagram_len > 0) {
+            send_dgram(initial_datagram, initial_datagram_len);
+            if (hard_err && !any_sent) {
+                ::fcntl(target_fd, F_SETFL, orig_flags);
+                return false;
+            }
+        }
+        while (!hard_err && !datagrams_.empty()) {
+            const auto& pkt = datagrams_.front();
+            send_dgram(pkt.data(), pkt.size());
+            datagrams_.pop_front();
+        }
+        std::deque<std::vector<uint8_t>>().swap(datagrams_);
+        queued_bytes_ = 0;
+
+        idle_timeout_sec_ = (idle_timeout_sec > 0) ? idle_timeout_sec : 300;
+        last_io_sec_.store(AnyTlsRelayReactor::now_sec(), std::memory_order_relaxed);
+        shard_ = shard;
+        adopted_fd_.store(target_fd, std::memory_order_seq_cst);
+        try {
+            reg_id_ = shard->add(tbl.get(), target_fd, shared_from_this(), false);
+            adopted_.store(true, std::memory_order_release);
+        } catch (...) {
+            adopted_fd_.store(-1, std::memory_order_seq_cst);
+            ::close(target_fd);
+            closed_ = true;
+            adopted_.store(true, std::memory_order_release);
+        }
+        return true;
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
@@ -335,9 +829,45 @@ public:
     void push_datagram(const uint8_t* data, size_t len) {
         // Outbound treats read() == 0 as EOF; ignore empty datagrams on leg queue.
         if (len == 0) return;
+        if (adopted_.load(std::memory_order_acquire)) {
+            active_senders_.fetch_add(1, std::memory_order_seq_cst);
+            const int fd = adopted_fd_.load(std::memory_order_seq_cst);
+            if (fd >= 0) {
+                ssize_t n;
+                do {
+                    n = ::send(fd, data, len, anytls_send_flags() | MSG_DONTWAIT);
+                } while (n < 0 && errno == EINTR);
+                if (n > 0) {
+                    counters_.add_up(static_cast<size_t>(n));
+                    last_io_sec_.store(AnyTlsRelayReactor::now_sec(),
+                                       std::memory_order_relaxed);
+                }
+            }
+            active_senders_.fetch_sub(1, std::memory_order_seq_cst);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_ || queued_bytes_ + len > kUdpLegRxLimit) return;
+            if (closed_) return;
+            if (adopted_.load(std::memory_order_relaxed)) {
+                // Adopted concurrently before we acquired mutex_.
+                active_senders_.fetch_add(1, std::memory_order_seq_cst);
+                const int fd = adopted_fd_.load(std::memory_order_seq_cst);
+                if (fd >= 0) {
+                    ssize_t n;
+                    do {
+                        n = ::send(fd, data, len, anytls_send_flags() | MSG_DONTWAIT);
+                    } while (n < 0 && errno == EINTR);
+                    if (n > 0) {
+                        counters_.add_up(static_cast<size_t>(n));
+                        last_io_sec_.store(AnyTlsRelayReactor::now_sec(),
+                                           std::memory_order_relaxed);
+                    }
+                }
+                active_senders_.fetch_sub(1, std::memory_order_seq_cst);
+                return;
+            }
+            if (queued_bytes_ + len > kUdpLegRxLimit) return;
             datagrams_.emplace_back(data, data + len);
             queued_bytes_ += len;
         }
@@ -345,13 +875,24 @@ public:
     }
 
     void close() {
+        bool retire_reactor = false;
+        uint64_t reg = 0;
+        AnyTlsRelayReactor::Shard* shard = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             closed_ = true;
             std::deque<std::vector<uint8_t>>().swap(datagrams_);
             queued_bytes_ = 0;
+            if (adopted_.load(std::memory_order_relaxed) && shard_ && reg_id_ != 0) {
+                retire_reactor = true;
+                reg = reg_id_;
+                shard = shard_;
+            }
         }
         cv_.notify_all();
+        if (retire_reactor) {
+            shard->update_interest(reg, AnyTlsRelayReactor::kRetire);
+        }
     }
 
     bool is_closed() {
@@ -359,12 +900,71 @@ public:
         return closed_;
     }
 
+    int on_event(int events, int64_t available, int64_t now_sec,
+                 AlignedRawBuf& scratch, AnyTlsRelayReactor::CorkList& dirty) override {
+        using R = AnyTlsRelayReactor;
+        const int fd = adopted_fd_.load(std::memory_order_relaxed);
+        if (fd < 0) return R::kRetire;
+        if ((events & (R::kEvRead | R::kEvErr)) == 0) return R::kEvRead;
+
+        int64_t avail = (events & R::kEvRead) ? available : -1;
+        for (int drained = 0; drained < 32; ++drained) {
+            size_t got = 0;
+            bool added_dirty = false;
+            if (!transport_->cork_recv_udp(stream_id_, fd, encoded_addr_.data(),
+                                           encoded_addr_.size(), avail, scratch, got,
+                                           added_dirty)) {
+                transport_->close();
+                return R::kRetire;
+            }
+            if (added_dirty) {
+                R::mark_cork_dirty(dirty, transport_);
+            }
+            if (got == 0) break;
+            counters_.add_down(got);
+            last_io_sec_.store(now_sec, std::memory_order_relaxed);
+            if (avail >= 0 && avail <= 0) break;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        return closed_ ? R::kRetire : R::kEvRead;
+    }
+
+    bool expired(int64_t now_sec) const override {
+        return (now_sec - last_io_sec_.load(std::memory_order_relaxed)) >= idle_timeout_sec_;
+    }
+
+    void retire(bool) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+        }
+        const int fd = adopted_fd_.exchange(-1, std::memory_order_seq_cst);
+        while (active_senders_.load(std::memory_order_seq_cst) != 0) {}
+        if (fd >= 0) ::close(fd);
+        erase_udp_leg_if_same(entry_, host_lower_, target_port_, this);
+    }
+
 private:
     uint32_t stream_id_;
     std::shared_ptr<TransportIo> transport_;
+    std::shared_ptr<AnyTlsRelayReactor> reactor_;
+    std::weak_ptr<AnyTlsSessionTable> table_;
+    std::weak_ptr<ServerStreamEntry> entry_;
+    std::string host_lower_;
+    uint16_t target_port_{0};
     bool is_connect_;
     bool addr_valid_{true};
     std::vector<uint8_t> encoded_addr_;
+
+    std::atomic<bool> adopted_{false};
+    std::atomic<int> adopted_fd_{-1};
+    std::atomic<uint32_t> active_senders_{0};
+    std::atomic<int64_t> last_io_sec_{AnyTlsRelayReactor::now_sec()};
+    int idle_timeout_sec_{300};
+    AnyTlsTrafficCounters counters_;
+    AnyTlsRelayReactor::Shard* shard_{nullptr};
+    uint64_t reg_id_{0};
 
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -420,6 +1020,19 @@ struct ServerStreamEntry {
         }
     }
 };
+
+void erase_udp_leg_if_same(const std::weak_ptr<ServerStreamEntry>& weak_entry,
+                           const std::string& host_lower, uint16_t port,
+                           const void* leg_ptr) {
+    auto entry = weak_entry.lock();
+    if (!entry) return;
+    UdpLegKey key{host_lower, port};
+    std::lock_guard<std::mutex> lock(entry->legs_mutex);
+    auto it = entry->uot_legs.find(key);
+    if (it != entry->uot_legs.end() && it->second.get() == leg_ptr) {
+        entry->uot_legs.erase(it);
+    }
+}
 
 // ------------------------- Landing Client Session & Pool --------------------
 
@@ -957,6 +1570,7 @@ AnyTlsInbound::~AnyTlsInbound() {
         for (int fd : active_fds_) ::shutdown(fd, SHUT_RDWR);
         conn_cv_.wait(lock, [&] { return active_workers_ == 0; });
     }
+    reactor_.reset();
     if (ctx_) {
         SSL_CTX_free(ctx_);
         ctx_ = nullptr;
@@ -1103,7 +1717,10 @@ bool AnyTlsInbound::start_worker(int fd, Fn&& task) {
         if (fd >= 0) active_fds_.insert(fd);
         if (before_start_) before_start_();
         spawn_detached_worker([this, task = std::forward<Fn>(task)]() mutable {
-            task();
+            {
+                auto run = std::move(task);
+                run();
+            }
             std::lock_guard<std::mutex> done(conn_mutex_);
             if (--active_workers_ == 0) conn_cv_.notify_all();
         });
@@ -1131,8 +1748,10 @@ bool AnyTlsInbound::start_listener(const std::string& address, uint16_t port) {
     listen_fd_ = fd;
     try {
         if (before_start_) before_start_();
+        reactor_ = AnyTlsRelayReactor::acquire();
         accept_thread_ = std::thread([this] { serve(); });
     } catch (...) {
+        reactor_.reset();
         ::close(fd);
         listen_fd_ = -1;
         stop_pipe_.reset();
@@ -1173,6 +1792,7 @@ void AnyTlsInbound::handle_tls_connection(int fd) {
     }
 
     transport->close();
+    transport->release_cork_buffer();
     untrack_connection(fd);
 }
 
@@ -1203,6 +1823,7 @@ void AnyTlsInbound::handle_shadowtls_connection(int fd) {
     }
 
     transport->close();
+    transport->release_cork_buffer();
     untrack_connection(fd);
 }
 
@@ -1238,11 +1859,7 @@ bool AnyTlsInbound::authenticate(TransportIo& transport,
 void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                                  std::shared_ptr<const std::string> account,
                                  const std::array<uint8_t, 32>& user_hash) {
-    struct SessionTable {
-        std::mutex mutex;
-        std::unordered_map<uint32_t, std::shared_ptr<ServerStreamEntry>> streams;
-    };
-    auto table = std::make_shared<SessionTable>();
+    auto table = std::make_shared<AnyTlsSessionTable>();
 
     bool settings_seen = false;
     uint8_t peer_version = 0;
@@ -1286,7 +1903,8 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 leg = it->second;
             } else {
                 leg = std::make_shared<AnyTlsUdpLegStream>(
-                    entry->id, transport, dst_host, dst_port, entry->uot_is_connect);
+                    entry->id, transport, reactor_, table, entry, dst_host, key.host_lower,
+                    dst_port, entry->uot_is_connect);
                 entry->uot_legs[key] = leg;
                 created = true;
             }
@@ -1303,9 +1921,9 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                     entry->uot_legs.erase(it);
                 }
             };
-            auto task = [this, flow = std::move(flow), retire]() mutable {
+            auto task = [this, flow = std::move(flow), leg, retire]() mutable {
                 outbound_.dispatch_node(std::move(flow), stats_);
-                retire();
+                if (!leg->is_adopted()) retire();
             };
             if (!start_worker(-1, std::move(task))) retire();
         }
@@ -1403,7 +2021,8 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 }
 
                 auto tcp_stream = std::make_shared<AnyTlsTcpStream>(
-                    entry->id, transport, /*expect_synack=*/peer_version >= 2);
+                    entry->id, transport, reactor_, table, entry,
+                    /*expect_synack=*/peer_version >= 2);
                 if (parse_len > decoded.consumed) {
                     if (!tcp_stream->try_push(parse_ptr + decoded.consumed,
                                               parse_len - decoded.consumed)) {
@@ -1423,6 +2042,7 @@ void AnyTlsInbound::session_loop(std::shared_ptr<TransportIo> transport,
                 auto task = [this, flow = std::move(flow), table, transport, entry,
                              tcp_stream, sid]() mutable {
                     bool ok = outbound_.dispatch_node(std::move(flow), stats_);
+                    if (tcp_stream->is_adopted()) return;
                     if (!ok) {
                         tcp_stream->report_connect(false);
                     }
@@ -1648,6 +2268,7 @@ teardown:
     std::vector<std::shared_ptr<ServerStreamEntry>> remaining;
     {
         std::lock_guard<std::mutex> lock(table->mutex);
+        table->closing = true;
         for (auto& [id, entry] : table->streams) {
             remaining.push_back(entry);
         }
@@ -1655,6 +2276,9 @@ teardown:
     }
     for (auto& entry : remaining) {
         entry->close_from_peer();
+    }
+    if (reactor_) {
+        reactor_->close_owner_sync(table.get());
     }
 }
 

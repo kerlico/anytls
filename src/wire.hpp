@@ -162,13 +162,23 @@ public:
 
     bool send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, size_t len);
     bool send_psh_data(uint32_t sid, const uint8_t* data, size_t len);
+    bool cork_psh_data(uint32_t sid, const uint8_t* data, size_t len, bool& added_dirty);
+    bool cork_recv_tcp(uint32_t sid, int target_fd, int64_t& avail, size_t& out_bytes,
+                       bool& got_eof, bool& added_dirty);
+    bool cork_recv_udp(uint32_t sid, int target_fd, const uint8_t* prefix, size_t prefix_len,
+                       int64_t& avail, AlignedRawBuf& fallback_scratch,
+                       size_t& out_bytes, bool& added_dirty);
+    bool flush_cork();
+    void release_cork_buffer();
 
 protected:
-    // Only the TLS carrier can split a contiguous batch at exactly 16 KiB.
-    explicit TransportIo(bool batch_psh = false) : batch_psh_(batch_psh) {}
+    // Only carriers that can batch multiple PSH frames into contiguous records set batch_psh.
+    explicit TransportIo(bool batch_psh = false, size_t max_psh_data = kMaxCoalescedPshData)
+        : batch_psh_(batch_psh), max_psh_data_(max_psh_data) {}
 
     // Invoked with `write_mutex_` held and `len > 0`.
     virtual bool write_locked(const uint8_t* data, size_t len) = 0;
+    bool flush_cork_locked();
 
     static int64_t steady_now_sec() noexcept {
         return std::chrono::duration_cast<std::chrono::seconds>(
@@ -192,7 +202,10 @@ protected:
 
     std::mutex write_mutex_;
     const bool batch_psh_;
+    const size_t max_psh_data_;
     AlignedRawBuf tx_scratch_;
+    AlignedRawBuf cork_buf_;
+    size_t cork_used_{0};
     std::atomic<int64_t> last_io_sec_{steady_now_sec()};
     std::atomic<bool> steady_idle_mode_{false};
 };

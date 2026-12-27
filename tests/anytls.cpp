@@ -21,17 +21,26 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <sys/proc_info.h>
+#else
+#include <dirent.h>
+#endif
 
 using namespace kerlico;
 
@@ -1873,15 +1882,266 @@ void test_listener_stop(const std::string& cert, const std::string& key) {
     }
 }
 
-int main() {
-    uint16_t echo_port = start_echo();
-    uint16_t tls_port = free_port();
+namespace contract_tests {
+using namespace kerlico::anytls_internal;
 
+int count_open_fds() {
+#if defined(__APPLE__)
+    proc_fdinfo list[4096];
+    int n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, list, sizeof(list));
+    assert(n > 0 && size_t(n) < sizeof(list) && size_t(n) % sizeof(proc_fdinfo) == 0);
+    return n / static_cast<int>(sizeof(proc_fdinfo));
+#else
+    DIR* fds = opendir("/proc/self/fd");
+    assert(fds);
+    int count = 0;
+    while (auto* entry = readdir(fds)) {
+        if (entry->d_name[0] != '.') ++count;
+    }
+    assert(closedir(fds) == 0);
+    return count - 1;
+#endif
+}
+
+struct Origin {
+    int fd;
+    uint16_t port;
+    explicit Origin(bool udp = false, int window = 0) {
+        fd = ::socket(AF_INET, udp ? SOCK_DGRAM : SOCK_STREAM, 0);
+        assert(fd >= 0);
+        if (window) assert(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window)) == 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t n = sizeof(addr);
+        assert(::bind(fd, reinterpret_cast<sockaddr*>(&addr), n) == 0);
+        assert(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &n) == 0);
+        port = ntohs(addr.sin_port);
+        if (!udp) assert(::listen(fd, 4) == 0);
+        set_socket_timeouts(fd, 5000);
+    }
+    ~Origin() { ::close(fd); }
+    Origin(const Origin&) = delete;
+    Origin& operator=(const Origin&) = delete;
+    void take_connection() {
+        pollfd pfd{fd, POLLIN, 0};
+        assert(::poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
+        int data = ::accept(fd, nullptr, nullptr);
+        assert(data >= 0);
+        ::close(fd);
+        fd = data;
+        set_socket_timeouts(fd, 5000);
+    }
+    void receive(const std::vector<uint8_t>& expected) const {
+        std::vector<uint8_t> bytes(expected.size());
+        assert(fd_read_exact(fd, bytes.data(), bytes.size()));
+        assert(bytes == expected);
+    }
+};
+
+struct LiveNode {
+    Outbound outbound;
+    Stats stats;
+    uint16_t port;
+    std::unique_ptr<AnyTlsInbound> server;
+    LiveNode(const std::string& cert, const std::string& key, bool sniff) : port(free_port()) {
+        NodeRoute route;
+        route.default_choice = OutboundChoice::NativeV4;
+        route.sniff = sniff;
+        if (sniff) {
+            route.rules.push_back(
+                Rule{{"full:contract.invalid"}, OutboundChoice::NativeV4, std::nullopt});
+        }
+        outbound.set_node_route("contract", std::move(route));
+        server = std::make_unique<AnyTlsInbound>("contract", outbound, stats);
+        assert(server->add_user({"alice@example", "secret"}));
+        assert(server->listen("127.0.0.1", port, cert, key));
+    }
+    void stop(int expected) {
+        ::alarm(10);
+        server.reset();
+        const int actual = count_open_fds();
+        ::alarm(0);
+        if (actual != expected) {
+            std::fprintf(stderr, "immediate post-stop FD count %d, expected %d\n", actual,
+                         expected);
+        }
+        assert(actual == expected);
+    }
+    void check_stats(uint64_t up, uint64_t down) const {
+        for (std::string name :
+             {"user>>>alice@example", "inbound>>>contract", "outbound>>>native-v4"}) {
+            assert(stats.get(name + ">>>traffic>>>uplink") == up);
+            assert(stats.get(name + ">>>traffic>>>downlink") == down);
+        }
+    }
+};
+
+void require_frame(SSL* peer, uint8_t command, uint32_t id,
+                   const std::vector<uint8_t>& expected = {}) {
+    Frame frame{};
+    std::vector<uint8_t> bytes;
+    assert(read_frame(peer, frame, bytes));
+    assert(frame.command == command && frame.stream_id == id && bytes == expected);
+}
+
+void authenticate_peer(TestClient& client) {
+    assert(client.valid());
+    set_socket_timeouts(client.raw_fd(), 5000);
+    const std::vector<uint8_t> settings{'v', '=', '2'};
+    std::vector<uint8_t> frames;
+    append_frame(frames, kCmdSettings, 0, settings.data(), settings.size());
+    assert(client.authenticate("secret", frames));
+    require_frame(client.raw_ssl(), kCmdServerSettings, 0, settings);
+}
+
+void open_target(SSL* peer, uint32_t id, Origin& target,
+                 const std::vector<uint8_t>& first = {}, bool udp = false) {
+    std::vector<uint8_t> request;
+    if (udp) {
+        assert(encode_target_addr(std::string(kUotV2Host), 0, AddrFamily::Socks, request));
+        request.push_back(1);
+    }
+    assert(encode_target_addr("127.0.0.1", target.port, AddrFamily::Socks, request));
+    request.insert(request.end(), first.begin(), first.end());
+    assert(request.size() <= kMaxFrameData);
+    assert(send_frame(peer, kCmdSyn, id, nullptr, 0));
+    assert(send_frame(peer, kCmdPsh, id, request.data(), request.size()));
+    require_frame(peer, kCmdSynAck, id);
+    if (!udp) target.take_connection();
+}
+
+void test_pending_fin_and_sibling(const std::string& cert, const std::string& key) {
+    Origin slow(false, 16384), fast;
+    const int peers = count_open_fds();
+    LiveNode node(cert, key, true);
+    TestClient client(node.port);
+    authenticate_peer(client);
+    SSL* peer = client.raw_ssl();
+    auto bytes = make_pattern(3 * 1024 * 1024 + 31, 0x52);
+    for (size_t i = 0; i + sizeof(i) <= bytes.size(); i += 4096) {
+        std::memcpy(bytes.data() + i, &i, sizeof(i));
+    }
+    constexpr size_t prefix = 8193;
+    open_target(peer, 21, slow, std::vector<uint8_t>(bytes.begin(), bytes.begin() + prefix));
+    auto ping = make_pattern(57, 0x83);
+    open_target(peer, 22, fast, ping);
+    fast.receive(ping);
+    for (size_t offset = prefix; offset < bytes.size();) {
+        size_t take = std::min<size_t>(32768, bytes.size() - offset);
+        assert(send_frame(peer, kCmdPsh, 21, bytes.data() + offset, take));
+        offset += take;
+    }
+    assert(send_frame(peer, kCmdFin, 21, nullptr, 0));
+    assert(send_frame(peer, kCmdHeartRequest, 91, nullptr, 0));
+    require_frame(peer, kCmdHeartResponse, 91);
+    assert(send_frame(peer, kCmdPsh, 22, ping.data(), ping.size()));
+    fast.receive(ping);
+    assert(fd_write_all(fast.fd, ping.data(), ping.size()));
+    assert(client.read_reply(22, ping.size()) == ping);
+    slow.receive(bytes);
+    uint8_t extra;
+    assert(::recv(slow.fd, &extra, 1, 0) == 0);
+    assert(::shutdown(fast.fd, SHUT_WR) == 0);
+    require_frame(peer, kCmdFin, 22);
+    node.stop(peers + 1);
+    node.check_stats(bytes.size() + 2 * ping.size(), ping.size());
+}
+
+void test_stop_with_udp_and_tcp(const std::string& cert, const std::string& key) {
+    Origin first(true), second(true), target;
+    const int peers = count_open_fds();
+    LiveNode node(cert, key, false);
+    TestClient client(node.port);
+    authenticate_peer(client);
+    auto* peer = client.raw_ssl();
+    auto ping = make_pattern(37, 0x25);
+    open_target(peer, 31, target, ping);
+    target.receive(ping);
+    uint64_t amount = 0;
+    uint32_t id = 32;
+    for (Origin* leg : {&first, &second}) {
+        auto packet = make_pattern(1000 + id, static_cast<uint8_t>(id));
+        std::vector<uint8_t> frame{uint8_t(packet.size() >> 8), uint8_t(packet.size())};
+        frame.insert(frame.end(), packet.begin(), packet.end());
+        open_target(peer, id, *leg, frame, true);
+        sockaddr_in src{};
+        socklen_t length = sizeof(src);
+        auto* addr = reinterpret_cast<sockaddr*>(&src);
+        std::array<uint8_t, 2048> got;
+        auto n = ::recvfrom(leg->fd, got.data(), got.size(), 0, addr, &length);
+        assert(n == static_cast<ssize_t>(packet.size()));
+        assert(std::equal(packet.begin(), packet.end(), got.begin()));
+        assert(::sendto(leg->fd, got.data(), static_cast<size_t>(n), 0, addr, length) == n);
+        assert(client.read_reply(id, frame.size()) == frame);
+        amount += packet.size();
+        ++id;
+    }
+    node.stop(peers + 1);
+    node.check_stats(amount + ping.size(), amount);
+}
+
+void test_stop_on_blocked_carrier(const std::string& cert, const std::string& key) {
+    Origin target;
+    const int peers = count_open_fds();
+    LiveNode node(cert, key, false);
+    TestClient client(node.port);
+    authenticate_peer(client);
+    int small = 8192;
+    assert(::setsockopt(client.raw_fd(), SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0);
+    assert(::setsockopt(target.fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+    const int target_flags = ::fcntl(target.fd, F_GETFL, 0);
+    assert(target_flags >= 0 && ::fcntl(target.fd, F_SETFL, target_flags | O_NONBLOCK) == 0);
+    open_target(client.raw_ssl(), 41, target);
+    auto block = make_pattern(32768, 0x67);
+    size_t sent = 0;
+    bool blocked = false;
+    while (sent < 16u * 1024 * 1024) {
+        auto n = ::send(target.fd, block.data(), block.size(), MSG_DONTWAIT);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        assert(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        pollfd pfd{target.fd, POLLOUT, 0};
+        int rc = ::poll(&pfd, 1, 100);
+        if (rc == 0) {
+            blocked = true;
+            break;
+        }
+        assert(rc == 1 && (pfd.revents & POLLOUT));
+    }
+    assert(blocked && sent > 0);
+    node.stop(peers + 1);
+}
+
+void run_all(const std::string& cert, const std::string& key) {
+    const int start = count_open_fds();
+    test_listener_stop(cert, key);
+    assert(count_open_fds() == start);
+    test_pending_fin_and_sibling(cert, key);
+    assert(count_open_fds() == start);
+    for (int i = 0; i < 8; ++i) {
+        test_stop_with_udp_and_tcp(cert, key);
+        assert(count_open_fds() == start);
+    }
+    test_stop_on_blocked_carrier(cert, key);
+    assert(count_open_fds() == start);
+}
+}  // namespace contract_tests
+
+int main() {
+    std::signal(SIGPIPE, SIG_IGN);
     std::string cert = load_test_artifact("test-cert.crt");
     std::string key = load_test_artifact("test-cert.key");
     assert(!cert.empty() && !key.empty());
 
-    test_listener_stop(cert, key);
+    contract_tests::run_all(cert, key);
+
+    uint16_t echo_port = start_echo();
+    uint16_t tls_port = free_port();
+
     test_launch_rollback(cert, key, echo_port);
 
     Stats stats;

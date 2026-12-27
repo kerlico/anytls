@@ -643,6 +643,7 @@ bool TransportIo::read_exact_deadline(uint8_t* buf, size_t len,
 bool TransportIo::write_all(const uint8_t* data, size_t len) {
     if (len == 0) return true;
     std::lock_guard<std::mutex> lock(write_mutex_);
+    if (!flush_cork_locked()) return false;
     bool ok = write_locked(data, len);
     if (ok) note_io_activity();
     return ok;
@@ -682,10 +683,197 @@ bool FrameReader::next(TransportIo& transport, FrameHeader& hdr, const uint8_t*&
     return true;
 }
 
+bool TransportIo::flush_cork_locked() {
+    if (cork_used_ == 0) return true;
+    const size_t len = cork_used_;
+    cork_used_ = 0;
+    bool ok = write_locked(cork_buf_.data(), len);
+    if (ok) note_io_activity();
+    return ok;
+}
+
+bool TransportIo::flush_cork() {
+    if (!batch_psh_) return true;
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    return flush_cork_locked();
+}
+
+void TransportIo::release_cork_buffer() {
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    cork_used_ = 0;
+    cork_buf_ = AlignedRawBuf{};
+}
+
+bool TransportIo::cork_psh_data(uint32_t sid, const uint8_t* data, size_t len,
+                                bool& added_dirty) {
+    added_dirty = false;
+    if (len == 0) return true;
+    if (!batch_psh_) {
+        return send_psh_data(sid, data, len);
+    }
+    const size_t cap = kMaxBatchRecords * (kFrameHeaderSize + max_psh_data_);
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    if (cork_buf_.capacity() < cap) {
+        cork_buf_.ensure_capacity(cap, cork_used_);
+    }
+    while (len > 0) {
+        const size_t chunk = std::min(max_psh_data_, len);
+        const size_t frame_sz = kFrameHeaderSize + chunk;
+        if (cork_used_ + frame_sz > cap) {
+            if (!flush_cork_locked()) return false;
+        }
+        auto hdr = encode_frame_header(CmdPsh, sid, static_cast<uint16_t>(chunk));
+        std::memcpy(cork_buf_.data() + cork_used_, hdr.data(), kFrameHeaderSize);
+        std::memcpy(cork_buf_.data() + cork_used_ + kFrameHeaderSize, data, chunk);
+        cork_used_ += frame_sz;
+        data += chunk;
+        len -= chunk;
+    }
+    added_dirty = (cork_used_ > 0);
+    return true;
+}
+
+bool TransportIo::cork_recv_tcp(uint32_t sid, int target_fd, int64_t& avail,
+                                size_t& out_bytes, bool& got_eof, bool& added_dirty) {
+    out_bytes = 0;
+    got_eof = false;
+    added_dirty = false;
+    if (!batch_psh_) {
+        uint8_t buf[16384];
+        ssize_t n;
+        do {
+            n = ::recv(target_fd, buf, sizeof buf, MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0) {
+            out_bytes = static_cast<size_t>(n);
+            if (avail >= 0) avail -= static_cast<int64_t>(out_bytes);
+            return send_psh_data(sid, buf, out_bytes);
+        }
+        if (n == 0) {
+            got_eof = true;
+            return true;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) got_eof = true;
+        return true;
+    }
+
+    const size_t slot_stride = kFrameHeaderSize + max_psh_data_;
+    const size_t cap = kMaxBatchRecords * slot_stride;
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    if (cork_buf_.capacity() < cap) {
+        cork_buf_.ensure_capacity(cap, cork_used_);
+    }
+    if (cap - cork_used_ < 2 * slot_stride) {
+        if (!flush_cork_locked()) return false;
+    }
+
+    // Reserve a 7-byte frame header gap before each payload slot so readv()
+    // fills cork_buf_ directly without an intermediate scratch buffer or copy.
+    iovec iov[kMaxBatchRecords];
+    size_t offsets[kMaxBatchRecords];
+    size_t pos = cork_used_;
+    int nslots = 0;
+    while (nslots < static_cast<int>(kMaxBatchRecords) && pos + slot_stride <= cap) {
+        offsets[nslots] = pos;
+        iov[nslots].iov_base = cork_buf_.data() + pos + kFrameHeaderSize;
+        iov[nslots].iov_len = max_psh_data_;
+        pos += slot_stride;
+        ++nslots;
+    }
+
+    ssize_t n;
+    do {
+        n = ::readv(target_fd, iov, nslots);
+    } while (n < 0 && errno == EINTR);
+    if (n == 0) {
+        got_eof = true;
+        return true;
+    }
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) got_eof = true;
+        return true;
+    }
+
+    size_t rem = static_cast<size_t>(n);
+    out_bytes = rem;
+    if (avail >= 0) avail -= static_cast<int64_t>(rem);
+    for (int i = 0; i < nslots && rem > 0; ++i) {
+        const size_t chunk = std::min(rem, max_psh_data_);
+        auto hdr = encode_frame_header(CmdPsh, sid, static_cast<uint16_t>(chunk));
+        std::memcpy(cork_buf_.data() + offsets[i], hdr.data(), kFrameHeaderSize);
+        cork_used_ = offsets[i] + kFrameHeaderSize + chunk;
+        rem -= chunk;
+    }
+    added_dirty = (cork_used_ > 0);
+    return true;
+}
+
+bool TransportIo::cork_recv_udp(uint32_t sid, int target_fd, const uint8_t* prefix,
+                                size_t prefix_len, int64_t& avail,
+                                AlignedRawBuf& fallback_scratch, size_t& out_bytes,
+                                bool& added_dirty) {
+    out_bytes = 0;
+    added_dirty = false;
+    const size_t hdr_len = prefix_len + 2;
+    const size_t max_dgram = (max_psh_data_ > hdr_len) ? (max_psh_data_ - hdr_len) : 0;
+
+    // Fast zero-copy path: when kqueue reports queued bytes <= max_dgram, the
+    // next datagram cannot exceed max_dgram, so recv() writes straight into
+    // cork_buf_ without touching fallback_scratch or risking truncation.
+    if (batch_psh_ && avail >= 0 && static_cast<size_t>(avail) <= max_dgram) {
+        const size_t cap = kMaxBatchRecords * (kFrameHeaderSize + max_psh_data_);
+        std::lock_guard<std::mutex> lock(write_mutex_);
+        if (cork_buf_.capacity() < cap) {
+            cork_buf_.ensure_capacity(cap, cork_used_);
+        }
+        const size_t need = kFrameHeaderSize + hdr_len + static_cast<size_t>(avail);
+        if (cork_used_ + need > cap) {
+            if (!flush_cork_locked()) return false;
+        }
+        uint8_t* slot = cork_buf_.data() + cork_used_;
+        ssize_t n;
+        do {
+            n = ::recv(target_fd, slot + kFrameHeaderSize + hdr_len, max_dgram, MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) return true;
+        const size_t got = static_cast<size_t>(n);
+        const size_t payload_len = hdr_len + got;
+        auto fhdr = encode_frame_header(CmdPsh, sid, static_cast<uint16_t>(payload_len));
+        std::memcpy(slot, fhdr.data(), kFrameHeaderSize);
+        if (prefix_len > 0) {
+            std::memcpy(slot + kFrameHeaderSize, prefix, prefix_len);
+        }
+        slot[kFrameHeaderSize + prefix_len] = static_cast<uint8_t>((got >> 8) & 0xFF);
+        slot[kFrameHeaderSize + prefix_len + 1] = static_cast<uint8_t>(got & 0xFF);
+        cork_used_ += kFrameHeaderSize + payload_len;
+        out_bytes = got;
+        avail -= static_cast<int64_t>(got);
+        added_dirty = true;
+        return true;
+    }
+
+    fallback_scratch.ensure_capacity(hdr_len + 65535);
+    ssize_t n;
+    do {
+        n = ::recv(target_fd, fallback_scratch.data() + hdr_len, 65535, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) return true;
+    const size_t got = static_cast<size_t>(n);
+    if (prefix_len > 0) {
+        std::memcpy(fallback_scratch.data(), prefix, prefix_len);
+    }
+    fallback_scratch.data()[prefix_len] = static_cast<uint8_t>((got >> 8) & 0xFF);
+    fallback_scratch.data()[prefix_len + 1] = static_cast<uint8_t>(got & 0xFF);
+    out_bytes = got;
+    if (avail >= 0) avail -= static_cast<int64_t>(got);
+    return cork_psh_data(sid, fallback_scratch.data(), hdr_len + got, added_dirty);
+}
+
 bool TransportIo::send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, size_t len) {
     if (len > kMaxFrameData) return false;
     auto hdr = encode_frame_header(cmd, sid, static_cast<uint16_t>(len));
     std::lock_guard<std::mutex> lock(write_mutex_);
+    if (!flush_cork_locked()) return false;
     if (len == 0) {
         bool ok = write_locked(hdr.data(), hdr.size());
         if (ok) note_io_activity();
@@ -707,15 +895,16 @@ bool TransportIo::send_frame(uint8_t cmd, uint32_t sid, const uint8_t* data, siz
 bool TransportIo::send_psh_data(uint32_t sid, const uint8_t* data, size_t len) {
     if (len == 0) return true;
     std::lock_guard<std::mutex> lock(write_mutex_);
+    if (!flush_cork_locked()) return false;
     // Never wait for more data or combine different callers. Each full
     // frame occupies one complete BoringSSL plaintext record.
     const size_t limit = batch_psh_ ? kMaxBatchRecords : 1;
-    const size_t records = std::min(limit, 1 + (len - 1) / kMaxCoalescedPshData);
-    reserve_tx(records * kMaxTlsPlain);
+    const size_t records = std::min(limit, 1 + (len - 1) / max_psh_data_);
+    reserve_tx(records * (kFrameHeaderSize + max_psh_data_));
     while (len) {
         size_t used = 0;
         for (size_t i = 0; i < records && len; ++i) {
-            const size_t chunk = std::min(kMaxCoalescedPshData, len);
+            const size_t chunk = std::min(max_psh_data_, len);
             auto hdr = encode_frame_header(CmdPsh, sid, static_cast<uint16_t>(chunk));
             std::memcpy(tx_scratch_.data() + used, hdr.data(), kFrameHeaderSize);
             std::memcpy(tx_scratch_.data() + used + kFrameHeaderSize, data, chunk);

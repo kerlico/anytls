@@ -66,6 +66,7 @@ LandFn make_anytls_landing(AnyTlsLandingConfig config);
 
 namespace anytls_internal {
 class TransportIo;
+class AnyTlsRelayReactor;
 struct PaddingScheme;
 }  // namespace anytls_internal
 
@@ -116,6 +117,7 @@ private:
     std::vector<std::string> shadow_passwords_;
     int listen_fd_{-1};
     StopPipe stop_pipe_;
+    std::shared_ptr<anytls_internal::AnyTlsRelayReactor> reactor_;
     std::thread accept_thread_;
     std::function<void()> before_start_;
     std::atomic<bool> stopping_{false};
