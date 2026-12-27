@@ -229,20 +229,7 @@ bool fd_write_all(int fd, const uint8_t* data, size_t len) {
     return true;
 }
 
-bool fd_writev_all(int fd, const uint8_t* hdr, size_t hdr_len, const uint8_t* body,
-                   size_t body_len) {
-    iovec iov[2]{};
-    int iov_cnt = 0;
-    if (hdr_len > 0) {
-        iov[iov_cnt].iov_base = const_cast<uint8_t*>(hdr);
-        iov[iov_cnt].iov_len = hdr_len;
-        ++iov_cnt;
-    }
-    if (body_len > 0) {
-        iov[iov_cnt].iov_base = const_cast<uint8_t*>(body);
-        iov[iov_cnt].iov_len = body_len;
-        ++iov_cnt;
-    }
+bool fd_writev_list_all(int fd, iovec* iov, int iov_cnt) {
     int cur = 0;
     while (cur < iov_cnt) {
         msghdr msg{};
@@ -265,6 +252,23 @@ bool fd_writev_all(int fd, const uint8_t* hdr, size_t hdr_len, const uint8_t* bo
         }
     }
     return true;
+}
+
+bool fd_writev_all(int fd, const uint8_t* hdr, size_t hdr_len, const uint8_t* body,
+                   size_t body_len) {
+    iovec iov[2]{};
+    int iov_cnt = 0;
+    if (hdr_len > 0) {
+        iov[iov_cnt].iov_base = const_cast<uint8_t*>(hdr);
+        iov[iov_cnt].iov_len = hdr_len;
+        ++iov_cnt;
+    }
+    if (body_len > 0) {
+        iov[iov_cnt].iov_base = const_cast<uint8_t*>(body);
+        iov[iov_cnt].iov_len = body_len;
+        ++iov_cnt;
+    }
+    return fd_writev_list_all(fd, iov, iov_cnt);
 }
 
 std::string strip_ipv6_brackets(const std::string& host) {
@@ -990,7 +994,12 @@ bool emit_padded_packet(TransportIo& transport, const uint8_t* packet, size_t le
 // ------------------------------------------------------ PlainTcpTransport ---
 
 PlainTcpTransport::PlainTcpTransport(int fd, std::vector<uint8_t> initial_read)
-    : fd_(fd), rx_buf_(std::move(initial_read)), rx_pos_(0), rx_len_(rx_buf_.size()) {}
+    : fd_(fd), rx_pos_(0), rx_len_(initial_read.size()) {
+    if (!initial_read.empty()) {
+        rx_buf_.ensure_capacity(initial_read.size());
+        std::memcpy(rx_buf_.data(), initial_read.data(), initial_read.size());
+    }
+}
 
 PlainTcpTransport::~PlainTcpTransport() {
     close();
@@ -1019,9 +1028,7 @@ ssize_t PlainTcpTransport::read_some(uint8_t* buf, size_t cap) {
             if (got > 0) note_io_activity();
             return got;
         }
-        if (rx_buf_.size() < kTransportRxBufSize) {
-            rx_buf_.resize(kTransportRxBufSize);
-        }
+        rx_buf_.ensure_capacity(kTransportRxBufSize);
         ssize_t got = fd_read_some(fd_, rx_buf_.data(), kTransportRxBufSize);
         if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
             should_retry_idle_eagain()) {

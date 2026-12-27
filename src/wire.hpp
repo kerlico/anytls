@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <vector>
 
 namespace kerlico::anytls_internal {
@@ -85,6 +86,7 @@ bool fd_read_exact_deadline(int fd, uint8_t* buf, size_t len,
 bool fd_write_all(int fd, const uint8_t* data, size_t len);
 bool fd_writev_all(int fd, const uint8_t* hdr, size_t hdr_len, const uint8_t* body,
                    size_t body_len);
+bool fd_writev_list_all(int fd, iovec* iov, int iov_cnt);
 int bind_tcp_listener(const std::string& address, uint16_t port);
 int dial_tcp_host(const std::string& host, uint16_t port, const DnsResolver* dns,
                   int timeout_ms = kHandshakeTimeoutMs);
@@ -247,7 +249,7 @@ protected:
 private:
     int fd_{-1};
     std::atomic<bool> closed_{false};
-    std::vector<uint8_t> rx_buf_;
+    AlignedRawBuf rx_buf_;
     size_t rx_pos_{0};
     size_t rx_len_{0};
 };
