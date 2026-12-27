@@ -96,22 +96,25 @@ On shutdown, the SDK `StopPipe` wakes the accept thread even on platforms where 
 
 ```mermaid
 flowchart LR
-    C["TLS or ShadowTLS carrier"] --> R["One FrameReader per session"]
+    C["TLS 1.3 or ShadowTLS carrier"] --> AEAD["Direct TLS 1.3 RX EVP_AEAD_CTX<br/>(0 ssl_mutex_ locks, in-place)"]
+    AEAD --> R["One FrameReader per session"]
     R --> V["Complete frame view"]
-    V --> S["Control handler or stream lookup"]
-    S --> Q["Bounded stream queue"]
-    Q --> A["Outbound or landing consumer"]
-    A --> W["Serialized session writer"]
-    W --> P["Negotiated padding or PSH framing"]
-    P --> T["TLS up to four records per write"]
-    P --> H["ShadowTLS per-frame writes"]
+    V -->|"TCP adopted"| UP["Direct nonblocking send()<br/>spill to ContiguousByteRing"]
+    V -->|"UoT adopted"| UUDP["Zero-copy parse + cached connect leg<br/>lock-free send()"]
+    V -->|"landing / fallback"| Q["Bounded stream queue"]
+    S["Carrier-pinned AnyTlsRelayReactor<br/>4 lazy 1 MiB CompactThread shards"] -->|"readv/recv directly into cork_buf_"| P["TransportIo cork batch<br/>(<= 4 records)"]
+    P --> TX["Direct TLS 1.3 TX (1 send)<br/>or ShadowTLS v3 (4-rec sendmsg)"]
 ```
 
-Both inbound and pooled landing sessions read complete frames through the same `FrameReader`. Its 16 KiB initial buffer accepts several frames or one full TLS plaintext record. Only an incomplete frame moves when the remaining tail cannot fit it. A larger frame grows the buffer once to fit 7 + 65,535 bytes, rounded to 64-byte alignment. The payload view expires at the next read. Consumers finish parsing it synchronously or copy into their own queue before then.
+Both inbound and pooled landing sessions read complete frames through `FrameReader`. Its 16 KiB initial buffer accepts several frames or one full TLS plaintext record; only an incomplete frame compacts and a larger frame grows once to `7 + 65,535` bytes (64-byte aligned).
 
-TCP queues grow in powers of two from 4 KiB to a 4 MiB per-stream cap using uninitialized aligned storage. Only committed bytes are readable. Overflow retires just that stream, so a slow reader cannot stall other streams. An orderly `CmdFin` leaves unread bytes available to drain. The single session reader and the stream writers share the TLS state lock only during BoringSSL operations. Blocking socket I/O runs outside that lock.
+Completed TLS 1.3 connections (`0x1301`, `0x1302`, `0x1303`) flush any deferred server `NewSessionTicket` records, extract traffic secrets and sequence numbers via BoringSSL, drain residual memory-BIO bytes, and free `SSL*` and both memory BIOs. Thereafter RX and TX run on cache-line-separated inline `EVP_AEAD_CTX` states (`rx_tls13_` is single-reader-only with zero mutexes; `tx_tls13_` is guarded solely by `write_mutex_` and seals up to 4 records into one `send`). Client-only `NewSessionTicket` messages, RFC 8446 `KeyUpdate` boundaries, and `close_notify` / `user_canceled` alerts are enforced strictly in order. TLS 1.2 stays on `SSL*` + `BIO_s_mem`.
 
-After negotiated padding, a PSH write splits payloads at 16,377 bytes so each full frame including the 7-byte header fills one 16 KiB record. With BoringSSL, the writer submits up to four such frames together, including any short final frame. It never waits for future writes or gathers data from another stream. ShadowTLS retains per-frame writes because outer proofs or tags affect the available record space. Control frames and padded packets retain their own boundaries.
+Native TCP and UDP targets opened by `Outbound::dial_native` are adopted onto `AnyTlsRelayReactor` (`4` lazy `1 MiB`-stack `CompactThread` shards pinned by `SessionTable*`). Adopted TCP streams drain `initial_uplink` + pre-adoption queue under `table->mutex` -> `mutex_` -> `Shard::mu_`, write uplink directly to `target_fd` (spilling into `ContiguousByteRing` on `EAGAIN`, deferring `SHUT_WR` on peer `CmdFin` until the spill empties), and emit per-direction `CmdFin` once on target EOF. Downlink reads use `readv` directly into `TransportIo::cork_buf_` with 7-byte header gaps (`cork_recv_tcp`) and `recv` directly into `cork_buf_` when `kqueue` reports `ev.data <= max_dgram` (`cork_recv_udp`). Adopted UoT legs send uplink datagrams inline without `std::vector` allocations or condition-variable wakeups; connect-mode UoT streams cache `uot_connect_leg` with an atomic `closed_flag_` and `accounts_epoch_` check. Teardown sets `table->closing = true` under `table->mutex`, synchronously prunes the pinned shard (`close_owner_sync`), and releases `cork_buf_` after `session_loop` returns (never inside `close()`). Task captures are destroyed before `active_workers_` decrements so post-stop descriptor counts recover immediately.
+
+ShadowTLS v3 configures `TransportIo` with `max_psh_data_ = 16,373` so each `7 + 16,373 = 16,380 B` frame plus the 4-byte HMAC-SHA1 tag fits in a single `16,384 B` TLS ApplicationData record without spilling a 13-byte extra record. `ShadowTlsV3Transport::write_locked` batches up to 4 outer records per `sendmsg`, `HmacSha1` uses pre-keyed POD `SHA_CTX` pairs, and `PlainTcpTransport` / `ShadowTlsV{2,3}Transport` use lazy `AlignedRawBuf` RX buffers. Stream, account, and non-connect UoT tables use `FlatHashMap` with MRU caches; `uniform_random_below` uses a `thread_local` ChaCha20 buffer; and `make_anytls_landing` caches its client `SSL_CTX`.
+
+Landing streams and fallback paths retain blocking `read()`/`write()` queues (TCP rings grow 4 KiB → 4 MiB). Per-stream overflow retires only the offending stream.
 
 ## 7. Configuration
 
@@ -152,8 +155,17 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback, 5. listener teardown with incomplete handshakes and injected launch failures for listeners, connections, TCP streams and UoT targets, 6. split and coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close |
+| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback; 5. listener teardown with incomplete handshakes and injected launch failures for listeners, connections, TCP streams and UoT targets; 6. split/coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close; 7. reactor contract tests (pending FIN + sibling, 8x TCP+UDP stop with immediate FD equality, blocked-carrier stop); 8. TLS 1.2/1.3 control peer tests (`NewSessionTicket`, unrequested/requested `KeyUpdate`, 997-byte reads, clean `close_notify`, fatal alert) |
 
 ## 10. Performance
 
-With eight full PSH frames and a one-byte tail, the simulated TLS carrier receives three writes and the unbatched carrier receives nine. A single simulated carrier read supplies 128 adjacent empty control frames. These are transport call counts, not network throughput measurements. See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for shared techniques and benchmarking guidance.
+Isolated-process `2x ABBA` results (macOS arm64, `0.2 s` warmup + `3.0 s` window, `-O3 -UNDEBUG`):
+
+| Workload | Baseline (`5276843`) | Final (`0b53ac7`) | Key gain |
+|---|---|---|---|
+| **W1a** (TLS 1.3 TCP Down, 8 streams, 1 Gbps) | `1.68 / 1.85 ns/B`, `2.47 / 2.67 MiB`, `19` threads | `1.11 / 0.81 ns/B`, `1.56 / 1.53 MiB`, `4` threads (`r2` PASS) | **~2× CPU**, `-40%` footprint |
+| **W1b** (TLS 1.3 TCP Up, 8 streams, 1 Gbps) | `2.02 / 1.50 ns/B`, `208 / 200 calls/MiB`, `3.95 / 4.06 MiB`, `19` threads | `0.79 / 0.91 ns/B`, `149 / 142 calls/MiB`, `1.47 / 1.47 MiB`, `4` threads (`r4` PASS) | **~2× CPU**, `-63%` footprint |
+| **W2** (ShadowTLS v3 Down, 4 streams, 1 Gbps) | `2.08 / 1.94 ns/B`, `238 / 238 calls/MiB`, `1.70 / 1.57 MiB`, `11` threads | `0.93 / 0.98 ns/B`, `72.9 / 73.2 calls/MiB`, `1.12 / 1.12 MiB`, `4` threads (`r4` vs `r2`; `r3` vs `base` PASS) | **3.3× fewer syscalls**, **~2× CPU**, `-32%` footprint |
+| **W3** (UoT v2 UDP Echo, 4 legs, 500 Mbps) | `12.14 / 12.11 ns/B`, `5,055 / 5,051 calls/MiB`, `1.76 / 1.87 MiB`, `11` threads | `4.40 / 4.59 ns/B`, `2,880–2,920 calls/MiB`, `1.53 / 1.65 MiB`, `4` threads (`r2` vs `base` PASS; `r4` cut user CPU `-15..-20%`) | **2.7× faster**, `-43%` syscalls, `4.8×` fewer csw |
+
+See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for shared techniques and benchmarking guidance.
