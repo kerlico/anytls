@@ -2,6 +2,7 @@
 #include "kerlico/core/socket_tune.hpp"
 
 #include <openssl/bio.h>
+#include <openssl/chacha.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/md5.h>
@@ -39,15 +40,38 @@ int send_flags() {
 
 uint64_t uniform_random_below(uint64_t bound) {
     if (bound <= 1) return 0;
+    struct ChaChaRng {
+        uint8_t key[32]{};
+        uint8_t nonce[12]{};
+        uint8_t buf[256]{};
+        size_t pos{sizeof buf};
+        uint32_t counter{0};
+        bool seeded{false};
+
+        bool next_u64(uint64_t& out) {
+            if (!seeded) {
+                if (RAND_bytes(key, sizeof key) != 1 || RAND_bytes(nonce, sizeof nonce) != 1) {
+                    return false;
+                }
+                seeded = true;
+            }
+            if (pos + 8 > sizeof buf) {
+                static constexpr uint8_t kZeros[256]{};
+                CRYPTO_chacha_20(buf, kZeros, sizeof buf, key, nonce, counter);
+                counter += static_cast<uint32_t>(sizeof buf / 64);
+                pos = 0;
+            }
+            std::memcpy(&out, buf + pos, 8);
+            pos += 8;
+            return true;
+        }
+    };
+    thread_local ChaChaRng rng;
     const uint64_t zone = std::numeric_limits<uint64_t>::max() -
                           (std::numeric_limits<uint64_t>::max() % bound);
     for (;;) {
-        uint8_t bytes[8];
-        if (RAND_bytes(bytes, sizeof bytes) != 1) return 0;
         uint64_t val = 0;
-        for (int i = 0; i < 8; ++i) {
-            val |= (uint64_t(bytes[i]) << (i * 8));
-        }
+        if (!rng.next_u64(val)) return 0;
         if (val < zone) return val % bound;
     }
 }
@@ -1393,14 +1417,9 @@ std::shared_ptr<TlsTransport> TlsTransport::accept_server(int fd, SSL_CTX* serve
     return transport;
 }
 
-std::shared_ptr<TlsTransport> TlsTransport::connect_client(int fd,
-                                                           const AnyTlsLandingConfig& cfg) {
-    if (fd < 0) return nullptr;
+SSL_CTX* TlsTransport::build_client_ctx(const AnyTlsLandingConfig& cfg) {
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) {
-        ::close(fd);
-        return nullptr;
-    }
+    if (!ctx) return nullptr;
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
 
     if (!cfg.alpn.empty()) {
@@ -1408,7 +1427,6 @@ std::shared_ptr<TlsTransport> TlsTransport::connect_client(int fd,
         for (const auto& proto : cfg.alpn) {
             if (proto.empty() || proto.size() > 255) {
                 SSL_CTX_free(ctx);
-                ::close(fd);
                 return nullptr;
             }
             alpn_wire.push_back(static_cast<uint8_t>(proto.size()));
@@ -1417,7 +1435,6 @@ std::shared_ptr<TlsTransport> TlsTransport::connect_client(int fd,
         if (SSL_CTX_set_alpn_protos(ctx, alpn_wire.data(),
                                     static_cast<unsigned>(alpn_wire.size())) != 0) {
             SSL_CTX_free(ctx);
-            ::close(fd);
             return nullptr;
         }
     }
@@ -1429,17 +1446,33 @@ std::shared_ptr<TlsTransport> TlsTransport::connect_client(int fd,
         if (!cfg.ca_pem.empty()) {
             if (!load_ca_pem_into_store(SSL_CTX_get_cert_store(ctx), cfg.ca_pem)) {
                 SSL_CTX_free(ctx);
-                ::close(fd);
                 return nullptr;
             }
         } else {
             SSL_CTX_set_default_verify_paths(ctx);
         }
     }
+    return ctx;
+}
+
+std::shared_ptr<TlsTransport> TlsTransport::connect_client(int fd,
+                                                           const AnyTlsLandingConfig& cfg,
+                                                           SSL_CTX* shared_ctx) {
+    if (fd < 0) return nullptr;
+    SSL_CTX* owned_ctx = nullptr;
+    SSL_CTX* ctx = shared_ctx;
+    if (!ctx) {
+        owned_ctx = build_client_ctx(cfg);
+        ctx = owned_ctx;
+    }
+    if (!ctx) {
+        ::close(fd);
+        return nullptr;
+    }
 
     SSL* ssl = SSL_new(ctx);
     if (!ssl) {
-        SSL_CTX_free(ctx);
+        if (owned_ctx) SSL_CTX_free(owned_ctx);
         ::close(fd);
         return nullptr;
     }
@@ -1467,13 +1500,13 @@ std::shared_ptr<TlsTransport> TlsTransport::connect_client(int fd,
         if (rbio) ::BIO_free(rbio);
         if (wbio) ::BIO_free(wbio);
         SSL_free(ssl);
-        SSL_CTX_free(ctx);
+        if (owned_ctx) SSL_CTX_free(owned_ctx);
         ::close(fd);
         return nullptr;
     }
     SSL_set_bio(ssl, rbio, wbio);
 
-    auto transport = std::shared_ptr<TlsTransport>(new TlsTransport(fd, ssl, rbio, wbio, ctx));
+    auto transport = std::shared_ptr<TlsTransport>(new TlsTransport(fd, ssl, rbio, wbio, owned_ctx));
     if (!transport->run_handshake(/*is_server=*/false)) {
         return nullptr;
     }

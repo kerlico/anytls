@@ -295,7 +295,9 @@ public:
     ~TlsTransport() override;
 
     static std::shared_ptr<TlsTransport> accept_server(int fd, SSL_CTX* server_ctx);
-    static std::shared_ptr<TlsTransport> connect_client(int fd, const AnyTlsLandingConfig& cfg);
+    static SSL_CTX* build_client_ctx(const AnyTlsLandingConfig& cfg);
+    static std::shared_ptr<TlsTransport> connect_client(int fd, const AnyTlsLandingConfig& cfg,
+                                                        SSL_CTX* shared_ctx = nullptr);
 
     ssize_t read_some(uint8_t* buf, size_t cap) override;
     void close() override;
