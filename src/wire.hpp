@@ -47,7 +47,13 @@ constexpr size_t kTransportRxBufSize = 32 * 1024;
 constexpr int kHandshakeTimeoutMs = 10000;
 constexpr int kHandshakeDeadlineMs = 15000;
 constexpr int kSessionIdleTimeoutMs = 300000;
-constexpr int64_t kMaxPaddingSize = 1 << 20;  // 1 MiB
+constexpr int64_t kMaxPaddingSize = 1 << 20;            // 1 MiB cumulative cap per scheme
+constexpr int64_t kMaxPaddingPacketBytes = 256 << 10;   // 256 KiB cap per padded packet
+constexpr size_t kMaxPaddingSchemeBytes = 4096;         // 4 KiB max scheme payload
+constexpr size_t kMaxPaddingSchemeLines = 64;           // max lines in scheme text
+constexpr uint32_t kMaxPaddingStop = 64;                // max stop packet count
+constexpr size_t kMaxPaddingIntervalsPerPacket = 16;    // max items per packet rule
+constexpr size_t kMaxPaddingTotalIntervals = 128;       // max total items across scheme
 
 constexpr std::string_view kUotV2Host = "sp.v2.udp-over-tcp.arpa";
 constexpr std::string_view kUotV1Host = "sp.udp-over-tcp.arpa";
@@ -176,6 +182,12 @@ public:
                        size_t& out_bytes, bool& added_dirty);
     bool flush_cork();
     void release_cork_buffer();
+    void set_steady_idle_timeouts_for_test(int rcv_slice_ms, int idle_ms) {
+        set_read_timeout_ms(rcv_slice_ms);
+        idle_timeout_ms_.store(idle_ms, std::memory_order_relaxed);
+        note_io_activity();
+        steady_idle_mode_.store(true, std::memory_order_release);
+    }
 
 protected:
     // Only carriers that can batch multiple PSH frames into contiguous records set batch_psh.
@@ -186,18 +198,24 @@ protected:
     virtual bool write_locked(const uint8_t* data, size_t len) = 0;
     bool flush_cork_locked();
 
-    static int64_t steady_now_sec() noexcept {
-        return std::chrono::duration_cast<std::chrono::seconds>(
+    static int64_t steady_now_ms() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
     }
     void note_io_activity() noexcept {
-        last_io_sec_.store(steady_now_sec(), std::memory_order_relaxed);
+        last_io_ms_.store(steady_now_ms(), std::memory_order_relaxed);
+    }
+    void enter_steady_idle_mode(int fd, int idle_ms = kSessionIdleTimeoutMs) noexcept {
+        idle_timeout_ms_.store(idle_ms, std::memory_order_relaxed);
+        note_io_activity();
+        steady_idle_mode_.store(true, std::memory_order_release);
+        set_session_idle_timeouts(fd, idle_ms);
     }
     bool should_retry_idle_eagain() const noexcept {
-        if (!steady_idle_mode_.load(std::memory_order_relaxed)) return false;
-        return (steady_now_sec() - last_io_sec_.load(std::memory_order_relaxed)) <
-               (kSessionIdleTimeoutMs / 1000);
+        if (!steady_idle_mode_.load(std::memory_order_acquire)) return false;
+        return (steady_now_ms() - last_io_ms_.load(std::memory_order_relaxed)) <
+               idle_timeout_ms_.load(std::memory_order_relaxed);
     }
 
     void reserve_tx(size_t needed) {
@@ -212,7 +230,8 @@ protected:
     AlignedRawBuf tx_scratch_;
     AlignedRawBuf cork_buf_;
     size_t cork_used_{0};
-    std::atomic<int64_t> last_io_sec_{steady_now_sec()};
+    std::atomic<int64_t> last_io_ms_{steady_now_ms()};
+    std::atomic<int> idle_timeout_ms_{kSessionIdleTimeoutMs};
     std::atomic<bool> steady_idle_mode_{false};
 };
 

@@ -87,30 +87,44 @@ std::string hex_encode(const uint8_t* bytes, size_t len) {
     return out;
 }
 
-std::vector<PaddingSizeEntry> parse_size_list(const std::string& text) {
+std::optional<std::vector<PaddingSizeEntry>> parse_size_list(std::string_view text) {
+    if (text.empty()) return std::nullopt;
     std::vector<PaddingSizeEntry> out;
     size_t pos = 0;
     while (pos <= text.size()) {
+        if (out.size() >= kMaxPaddingIntervalsPerPacket) return std::nullopt;
         size_t comma = text.find(',', pos);
-        std::string item =
-            (comma == std::string::npos) ? text.substr(pos) : text.substr(pos, comma - pos);
+        std::string_view item =
+            (comma == std::string_view::npos) ? text.substr(pos) : text.substr(pos, comma - pos);
+        while (!item.empty() && (item.back() == '\r' || item.back() == ' ')) {
+            item.remove_suffix(1);
+        }
+        while (!item.empty() && item.front() == ' ') {
+            item.remove_prefix(1);
+        }
+        if (item.empty()) return std::nullopt;
         if (item == "c") {
             out.push_back(PaddingSizeEntry{true, 0, 0});
         } else {
             size_t dash = item.find('-');
-            if (dash != std::string::npos && item.find('-', dash + 1) == std::string::npos) {
-                auto a = parse_go_int(item.substr(0, dash));
-                auto b = parse_go_int(item.substr(dash + 1));
-                if (a.has_value() && b.has_value() && *a > 0 && *b > 0) {
-                    int64_t lo = std::min(*a, *b);
-                    int64_t hi = std::max(*a, *b);
-                    out.push_back(PaddingSizeEntry{false, lo, hi});
-                }
+            if (dash == std::string_view::npos ||
+                item.find('-', dash + 1) != std::string_view::npos) {
+                return std::nullopt;
             }
+            auto a = parse_go_int(std::string(item.substr(0, dash)));
+            auto b = parse_go_int(std::string(item.substr(dash + 1)));
+            if (!a.has_value() || !b.has_value() || *a <= 0 || *b <= 0) {
+                return std::nullopt;
+            }
+            int64_t lo = std::min(*a, *b);
+            int64_t hi = std::max(*a, *b);
+            if (hi > kMaxPaddingPacketBytes) return std::nullopt;
+            out.push_back(PaddingSizeEntry{false, lo, hi});
         }
-        if (comma == std::string::npos) break;
+        if (comma == std::string_view::npos) break;
         pos = comma + 1;
     }
+    if (out.empty()) return std::nullopt;
     return out;
 }
 
@@ -572,13 +586,23 @@ DecodeStatus decode_target_addr(const uint8_t* data, size_t len, AddrFamily fami
 }
 
 std::optional<PaddingScheme> PaddingScheme::parse(const uint8_t* data, size_t len) {
-    if (len == 0 || len > kMaxFrameData) return std::nullopt;
+    if (!data || len == 0 || len > kMaxPaddingSchemeBytes) return std::nullopt;
+    size_t line_count = 1;
+    for (size_t i = 0; i < len; ++i) {
+        if (data[i] == '\n' && ++line_count > kMaxPaddingSchemeLines) {
+            return std::nullopt;
+        }
+    }
+
     auto kv = parse_string_map(data, len);
-    if (kv.empty()) return std::nullopt;
+    if (kv.empty() || kv.size() > kMaxPaddingSchemeLines) return std::nullopt;
     auto stop_it = kv.find("stop");
     if (stop_it == kv.end()) return std::nullopt;
     auto stop_val = parse_go_int(stop_it->second);
-    if (!stop_val.has_value()) return std::nullopt;
+    if (!stop_val.has_value() || *stop_val < 0 ||
+        *stop_val > static_cast<int64_t>(kMaxPaddingStop)) {
+        return std::nullopt;
+    }
 
     PaddingScheme scheme;
     scheme.raw.assign(data, data + len);
@@ -587,26 +611,39 @@ std::optional<PaddingScheme> PaddingScheme::parse(const uint8_t* data, size_t le
     scheme.md5 = hex_encode(digest, sizeof digest);
     scheme.stop = static_cast<uint32_t>(*stop_val);
 
+    size_t total_intervals = 0;
+    int64_t scheme_total_bytes = 0;
     for (const auto& [k, v] : kv) {
+        if (k == "stop") continue;
         auto parsed_k = parse_go_int(k);
-        if (!parsed_k.has_value() || *parsed_k < 0 ||
-            *parsed_k > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
-            continue;
+        if (!parsed_k.has_value()) continue;
+        if (*parsed_k < 0 || *parsed_k > static_cast<int64_t>(kMaxPaddingStop)) {
+            return std::nullopt;
         }
         uint32_t pkt = static_cast<uint32_t>(*parsed_k);
-        if (std::to_string(pkt) != k) continue;
+        if (std::to_string(pkt) != k) return std::nullopt;
 
-        auto list = parse_size_list(v);
+        auto list_opt = parse_size_list(v);
+        if (!list_opt.has_value()) return std::nullopt;
+        auto& list = *list_opt;
         if (pkt == 0 && !list.empty() && list.front().is_check) {
             return std::nullopt;
         }
+        total_intervals += list.size();
+        if (total_intervals > kMaxPaddingTotalIntervals) return std::nullopt;
+
+        int64_t pkt_total_bytes = 0;
         for (const auto& entry : list) {
             if (!entry.is_check) {
                 int64_t largest =
                     (entry.min_val == entry.max_val) ? entry.max_val : (entry.max_val - 1);
-                if (largest < 0 || largest > kMaxPaddingSize) return std::nullopt;
+                if (largest <= 0 || largest > kMaxPaddingPacketBytes) return std::nullopt;
+                if (pkt_total_bytes > kMaxPaddingPacketBytes - largest) return std::nullopt;
+                pkt_total_bytes += largest;
             }
         }
+        if (scheme_total_bytes > kMaxPaddingSize - pkt_total_bytes) return std::nullopt;
+        scheme_total_bytes += pkt_total_bytes;
         scheme.packets[pkt] = std::move(list);
     }
     return scheme;
@@ -1082,13 +1119,11 @@ void PlainTcpTransport::close() {
 }
 
 void PlainTcpTransport::clear_read_timeout() {
-    note_io_activity();
-    steady_idle_mode_.store(true, std::memory_order_relaxed);
-    set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
+    enter_steady_idle_mode(fd_, kSessionIdleTimeoutMs);
 }
 
 void PlainTcpTransport::set_read_timeout_ms(int timeout_ms) {
-    steady_idle_mode_.store(false, std::memory_order_relaxed);
+    steady_idle_mode_.store(false, std::memory_order_release);
     set_socket_rcv_timeout(fd_, timeout_ms);
 }
 
@@ -1808,13 +1843,11 @@ void TlsTransport::close() {
 }
 
 void TlsTransport::clear_read_timeout() {
-    note_io_activity();
-    steady_idle_mode_.store(true, std::memory_order_relaxed);
-    set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
+    enter_steady_idle_mode(fd_, kSessionIdleTimeoutMs);
 }
 
 void TlsTransport::set_read_timeout_ms(int timeout_ms) {
-    steady_idle_mode_.store(false, std::memory_order_relaxed);
+    steady_idle_mode_.store(false, std::memory_order_release);
     set_socket_rcv_timeout(fd_, timeout_ms);
 }
 

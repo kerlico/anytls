@@ -2392,6 +2392,857 @@ int main() {
         stream.reset();
     }
 
+    // =========================================================================
+    // Hardening regressions:
+    //   1. Duplicate CmdSyn rejection (clean teardown, zero hang, exact FD recovery)
+    //      and per-session stream concurrency cap (256 streams).
+    //   2. Oversized / amplified CmdUpdatePaddingScheme rejection.
+    //   3. Server-first close_write() preserving uplink read(), plus abort().
+    //   4. ShadowTLS v2/v3 steady-state pure-downlink continuity, ShadowTLS v3
+    //      ClientHello replay cache, and ShadowTLS v2 h2 ALPN handling.
+    // =========================================================================
+
+    // 1a. Duplicate CmdSyn on a non-adopted blocking stream tears down cleanly without deadlock.
+    {
+        const int fds_before = contract_tests::count_open_fds();
+        std::mutex bmu;
+        std::condition_variable bcv;
+        bool reader_entered = false;
+
+        struct BlockingLandingStream final : public InboundStream {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& entered;
+            bool closed{false};
+            BlockingLandingStream(std::mutex& m, std::condition_variable& c, bool& e)
+                : mu(m), cv(c), entered(e) {}
+            size_t write(const uint8_t*, size_t len) override { return len; }
+            void close_write() override {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    closed = true;
+                }
+                cv.notify_all();
+            }
+            void abort() override { close_write(); }
+            size_t read(uint8_t*, size_t) override {
+                std::unique_lock<std::mutex> lock(mu);
+                entered = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return closed; });
+                return 0;
+            }
+        };
+
+        Stats dstats;
+        Outbound dout;
+        dout.add_landing_endpoint(
+            {"blocking", [&](const Destination&) -> std::shared_ptr<InboundStream> {
+                 return std::make_shared<BlockingLandingStream>(bmu, bcv, reader_entered);
+             }});
+        dout.add_landing_policy({"blocking", {"blocking"}});
+        NodeRoute droute;
+        droute.default_choice = OutboundChoice::Landing;
+        droute.landing_policy = "blocking";
+        dout.set_node_route("dup-syn-node", droute);
+
+        auto dup_inbound = std::make_unique<AnyTlsInbound>("dup-syn-node", dout, dstats);
+        assert(dup_inbound->add_user({"alice", "secret"}));
+        uint16_t dport = free_port();
+        assert(dup_inbound->listen("127.0.0.1", dport, cert, key));
+
+        {
+            TestClient cli(dport);
+            contract_tests::authenticate_peer(cli);
+            SSL* s = cli.raw_ssl();
+            std::vector<uint8_t> target_addr = {0x01, 127, 0, 0, 1,
+                                                uint8_t(echo_port >> 8), uint8_t(echo_port)};
+            assert(send_frame(s, kCmdSyn, 7, nullptr, 0));
+            assert(send_frame(s, kCmdPsh, 7, target_addr.data(), target_addr.size()));
+            contract_tests::require_frame(s, kCmdSynAck, 7);
+
+            {
+                std::unique_lock<std::mutex> lock(bmu);
+                assert(bcv.wait_for(lock, std::chrono::seconds(5),
+                                    [&] { return reader_entered; }));
+            }
+
+            // Duplicate CmdSyn(sid=7) must be rejected as a protocol error and tear down cleanly.
+            assert(send_frame(s, kCmdSyn, 7, nullptr, 0));
+            Frame alert_frame{};
+            std::vector<uint8_t> alert_body;
+            assert(read_frame(s, alert_frame, alert_body));
+            assert(alert_frame.command == anytls_internal::CmdAlert && !alert_body.empty());
+            uint8_t eof_byte = 0;
+            assert(SSL_read(s, &eof_byte, 1) == 0);
+        }
+
+        ::alarm(5);
+        dup_inbound.reset();
+        ::alarm(0);
+        assert(contract_tests::count_open_fds() == fds_before);
+    }
+
+    // 1b. Duplicate CmdSyn on an adopted native TCP stream AFTER client half-close (CmdFin)
+    //     while downlink is still open must also be rejected and tear down cleanly.
+    {
+        contract_tests::Origin held_target;
+        const int baseline_fds = contract_tests::count_open_fds();
+        contract_tests::LiveNode node(cert, key, false);
+        {
+            TestClient cli(node.port);
+            contract_tests::authenticate_peer(cli);
+            SSL* s = cli.raw_ssl();
+            contract_tests::open_target(s, 9, held_target);
+            assert(send_frame(s, kCmdFin, 9, nullptr, 0));
+            // Stream 9 downlink is still active on the reactor; reusing sid=9 is a protocol error.
+            assert(send_frame(s, kCmdSyn, 9, nullptr, 0));
+            Frame alert_frame{};
+            std::vector<uint8_t> alert_body;
+            assert(read_frame(s, alert_frame, alert_body));
+            assert(alert_frame.command == anytls_internal::CmdAlert && !alert_body.empty());
+            uint8_t eof_byte = 0;
+            assert(SSL_read(s, &eof_byte, 1) == 0);
+            uint8_t target_eof = 0;
+            assert(::recv(held_target.fd, &target_eof, 1, 0) == 0);
+        }
+        node.stop(baseline_fds);
+    }
+
+    // 1c. Per-session CmdSyn concurrency cap (256 active streams): stream 257 is rejected
+    //     with error CmdSynAck + CmdFin while active sibling streams remain usable.
+    {
+        TestClient cli(tls_port);
+        contract_tests::authenticate_peer(cli);
+        SSL* s = cli.raw_ssl();
+        for (uint32_t sid = 1; sid <= 256; ++sid) {
+            assert(send_frame(s, kCmdSyn, sid, nullptr, 0));
+        }
+        assert(send_frame(s, kCmdSyn, 257, nullptr, 0));
+        Frame f1{}, f2{};
+        std::vector<uint8_t> b1, b2;
+        assert(read_frame(s, f1, b1));
+        assert(f1.command == kCmdSynAck && f1.stream_id == 257 && !b1.empty());
+        assert(read_frame(s, f2, b2));
+        assert(f2.command == kCmdFin && f2.stream_id == 257 && b2.empty());
+
+        // Stream 1 still connects and echoes normally.
+        const std::string probe = "stream-cap-sibling-ok";
+        std::vector<uint8_t> req = {0x01, 127, 0, 0, 1,
+                                    uint8_t(echo_port >> 8), uint8_t(echo_port)};
+        req.insert(req.end(), probe.begin(), probe.end());
+        assert(send_frame(s, kCmdPsh, 1, req.data(), req.size()));
+        auto got = cli.read_reply(1, probe.size());
+        assert(std::string(got.begin(), got.end()) == probe);
+
+        // Non-connect UoT stream leg concurrency cap (128 destination legs):
+        // flooding >128 distinct UDP ports drops excess new legs while keeping leg #1 and session healthy.
+        uint16_t uport = start_udp_echo("CAP-UDP:");
+        assert(send_frame(s, kCmdFin, 2, nullptr, 0));
+        assert(send_frame(s, kCmdSyn, 300, nullptr, 0));
+        const std::string magic = "sp.v2.udp-over-tcp.arpa";
+        std::vector<uint8_t> uot_open = {0x03, static_cast<uint8_t>(magic.size())};
+        uot_open.insert(uot_open.end(), magic.begin(), magic.end());
+        uot_open.insert(uot_open.end(), {0, 0, 0x00, 0x01, 127, 0, 0, 1,
+                                         uint8_t(uport >> 8), uint8_t(uport)});
+        assert(send_frame(s, kCmdPsh, 300, uot_open.data(), uot_open.size()));
+
+        auto send_uot_dgram = [&](uint16_t dst_p, const std::string& msg) {
+            std::vector<uint8_t> pkt = {0x00, 127, 0, 0, 1, uint8_t(dst_p >> 8), uint8_t(dst_p),
+                                        uint8_t(msg.size() >> 8), uint8_t(msg.size())};
+            pkt.insert(pkt.end(), msg.begin(), msg.end());
+            assert(send_frame(s, kCmdPsh, 300, pkt.data(), pkt.size()));
+        };
+        send_uot_dgram(uport, "first");
+        for (uint16_t extra_p = 40000; extra_p < 40160; ++extra_p) {
+            if (extra_p == uport) continue;
+            send_uot_dgram(extra_p, "x");
+        }
+        send_uot_dgram(uport, "second");
+        assert(send_frame(s, kCmdHeartRequest, 301, nullptr, 0));
+
+        bool got_heart_301 = false;
+        bool got_second_udp = false;
+        std::vector<uint8_t> uot_rx;
+        while (!got_heart_301 || !got_second_udp) {
+            Frame uf{};
+            std::vector<uint8_t> ubody;
+            assert(read_frame(s, uf, ubody));
+            if (uf.command == kCmdHeartResponse && uf.stream_id == 301) {
+                got_heart_301 = true;
+            } else if (uf.command == kCmdPsh && uf.stream_id == 300) {
+                uot_rx.insert(uot_rx.end(), ubody.begin(), ubody.end());
+                while (uot_rx.size() >= 9) {
+                    uint16_t dlen =
+                        static_cast<uint16_t>((uint16_t(uot_rx[7]) << 8) | uot_rx[8]);
+                    if (uot_rx.size() < static_cast<size_t>(9 + dlen)) break;
+                    std::string pl(reinterpret_cast<const char*>(uot_rx.data() + 9), dlen);
+                    if (pl == "CAP-UDP:second") got_second_udp = true;
+                    uot_rx.erase(uot_rx.begin(), uot_rx.begin() + 9 + dlen);
+                }
+            }
+        }
+    }
+
+    // 2a & 2b. Oversized and memory-amplified CmdUpdatePaddingScheme rejection.
+    {
+        using namespace anytls_internal;
+        PaddingSchemeCell cell;
+        assert(cell.load()->md5 == kDefaultPaddingMd5);
+
+        auto reject_scheme = [&](const std::string& text) {
+            assert(!PaddingScheme::parse(reinterpret_cast<const uint8_t*>(text.data()),
+                                         text.size())
+                        .has_value());
+            assert(!cell.update(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+            assert(cell.load()->md5 == kDefaultPaddingMd5);
+        };
+
+        reject_scheme("");
+        reject_scheme("stop=-1\n0=30-30");
+        reject_scheme("stop=65\n0=30-30");
+        reject_scheme("stop=4\n0=c,30-30");
+        reject_scheme("stop=4\n1=100-200,malformed");
+
+        // Oversized payload (> 4096 bytes).
+        std::string huge_payload = "stop=4\n0=30-30\n#=";
+        huge_payload.append(5000, 'a');
+        reject_scheme(huge_payload);
+
+        // Excessive line count (> 64 lines).
+        std::string many_lines = "stop=8\n0=30-30";
+        for (int i = 0; i < 70; ++i) {
+            many_lines += "\nmeta" + std::to_string(i) + "=1";
+        }
+        reject_scheme(many_lines);
+
+        // Excessive intervals per packet (> 16 items).
+        std::string many_intervals = "stop=3\n0=30-30\n1=10-20";
+        for (int i = 0; i < 16; ++i) {
+            many_intervals += ",10-20";
+        }
+        reject_scheme(many_intervals);
+
+        // Per-packet padding > 256 KiB.
+        reject_scheme("stop=3\n0=30-30\n1=200000-200000,100000-100000");
+
+        // Cumulative scheme padding > 1 MiB across packets.
+        reject_scheme(
+            "stop=6\n0=30-30\n1=250000-250000\n2=250000-250000\n"
+            "3=250000-250000\n4=250000-250000\n5=250000-250000");
+
+        // End-to-end wire rejection: malicious server sending an oversized CmdUpdatePaddingScheme.
+        uint16_t mal_port = free_port();
+        int mal_lfd = bind_tcp_listener("127.0.0.1", mal_port);
+        assert(mal_lfd >= 0);
+        auto srv_ctx = contract_tests::tls_contract_ctx(TLS1_3_VERSION, true, cert, key);
+
+        std::thread mal_srv([&]() {
+            int cfd = ::accept(mal_lfd, nullptr, nullptr);
+            ::close(mal_lfd);
+            if (cfd < 0) return;
+            set_socket_timeouts(cfd, 5000);
+            auto tr = TlsTransport::accept_server(cfd, srv_ctx.get());
+            if (!tr) {
+                ::close(cfd);
+                return;
+            }
+            uint8_t auth_hdr[34]{};
+            if (tr->read_exact_deadline(
+                    auth_hdr, sizeof auth_hdr,
+                    std::chrono::steady_clock::now() + std::chrono::seconds(5))) {
+                uint16_t pad_len =
+                    static_cast<uint16_t>((uint16_t(auth_hdr[32]) << 8) | auth_hdr[33]);
+                std::vector<uint8_t> pad(pad_len);
+                if (pad_len == 0 ||
+                    tr->read_exact_deadline(
+                        pad.data(), pad.size(),
+                        std::chrono::steady_clock::now() + std::chrono::seconds(5))) {
+                    std::string bad_scheme = "stop=4\n0=30-30\npad=";
+                    bad_scheme.append(5000, 'x');
+                    tr->send_frame(CmdUpdatePaddingScheme, 0,
+                                   reinterpret_cast<const uint8_t*>(bad_scheme.data()),
+                                   bad_scheme.size());
+                    static constexpr char kSrv[] = "v=2";
+                    tr->send_frame(CmdServerSettings, 0, reinterpret_cast<const uint8_t*>(kSrv),
+                                   sizeof(kSrv) - 1);
+                    tr->send_frame(CmdSynAck, 1, nullptr, 0);
+                    uint8_t drain[64];
+                    (void)tr->read_some(drain, sizeof drain);
+                }
+            }
+            tr->close();
+        });
+
+        AnyTlsLandingConfig lcfg;
+        lcfg.address = "127.0.0.1";
+        lcfg.port = mal_port;
+        lcfg.password = "secret";
+        lcfg.server_name = "localhost";
+        lcfg.ca_pem = cert;
+        auto mal_dial = make_anytls_landing(lcfg);
+        assert(mal_dial(Destination{"127.0.0.1", echo_port, Transport::Tcp}) == nullptr);
+        mal_srv.join();
+    }
+
+    // 3a & 3b. Server-first close_write() preserves uplink read(), while abort() wakes read().
+    {
+        const std::string kGreeting = "SERVER-DOWNLINK-GREETING-BEFORE-FIN";
+        const std::string kLateUplink = "CLIENT-UPLINK-AFTER-SERVER-HALF-CLOSE";
+
+        std::mutex hmu;
+        std::condition_variable hcv;
+        std::string uplink_got;
+        bool uplink_closed = false;
+
+        struct ServerFirstHalfCloseStream final : public InboundStream {
+            const std::string& greeting;
+            std::mutex& mu;
+            std::condition_variable& cv;
+            std::string& got;
+            bool& closed;
+            bool sent_greeting{false};
+
+            ServerFirstHalfCloseStream(const std::string& g, std::mutex& m,
+                                       std::condition_variable& c, std::string& u, bool& cl)
+                : greeting(g), mu(m), cv(c), got(u), closed(cl) {}
+
+            size_t read(uint8_t* buf, size_t cap) override {
+                if (!sent_greeting) {
+                    sent_greeting = true;
+                    size_t n = std::min(cap, greeting.size());
+                    std::memcpy(buf, greeting.data(), n);
+                    return n;
+                }
+                // Returning 0 triggers Outbound::dial_landing -> AnyTlsTcpStream::close_write()
+                // while the client has not written any uplink bytes yet.
+                return 0;
+            }
+            size_t write(const uint8_t* data, size_t len) override {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    got.append(reinterpret_cast<const char*>(data), len);
+                }
+                cv.notify_all();
+                return len;
+            }
+            void close_write() override {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    closed = true;
+                }
+                cv.notify_all();
+            }
+        };
+
+        struct ServerAbortStream final : public InboundStream {
+            size_t read(uint8_t*, size_t) override {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            size_t write(const uint8_t*, size_t len) override { return len; }
+        };
+
+        Stats sstats;
+        Outbound sout;
+        sout.add_landing_endpoint(
+            {"srv-hc", [&](const Destination& dst) -> std::shared_ptr<InboundStream> {
+                 if (dst.port == 1) {
+                     return std::make_shared<ServerAbortStream>();
+                 }
+                 return std::make_shared<ServerFirstHalfCloseStream>(kGreeting, hmu, hcv,
+                                                                     uplink_got, uplink_closed);
+             }});
+        sout.add_landing_policy({"srv-hc", {"srv-hc"}});
+        NodeRoute sroute;
+        sroute.default_choice = OutboundChoice::Landing;
+        sroute.landing_policy = "srv-hc";
+        sout.set_node_route("srv-hc-node", sroute);
+
+        auto sinbound = std::make_unique<AnyTlsInbound>("srv-hc-node", sout, sstats);
+        assert(sinbound->add_user({"alice", "secret"}));
+        uint16_t sport = free_port();
+        assert(sinbound->listen("127.0.0.1", sport, cert, key));
+
+        AnyTlsLandingConfig cfg;
+        cfg.address = "127.0.0.1";
+        cfg.port = sport;
+        cfg.password = "secret";
+        cfg.server_name = "localhost";
+        cfg.ca_pem = cert;
+        auto dial = make_anytls_landing(cfg);
+
+        // Server half-closes downlink first; client sees greeting + EOF, THEN sends uplink.
+        auto stream = dial(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+        assert(stream);
+        auto down_bytes = stream_read_exact(*stream, kGreeting.size());
+        assert(std::string(down_bytes.begin(), down_bytes.end()) == kGreeting);
+        uint8_t eof_b = 0;
+        assert(stream->read(&eof_b, 1) == 0);
+
+        stream_write_all(*stream, reinterpret_cast<const uint8_t*>(kLateUplink.data()),
+                         kLateUplink.size());
+        stream->close_write();
+        {
+            std::unique_lock<std::mutex> lock(hmu);
+            assert(hcv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return uplink_got == kLateUplink && uplink_closed;
+            }));
+        }
+        stream.reset();
+
+        // Server abort() wakes blocked AnyTlsTcpStream::read() and emits CmdFin to client.
+        auto aborted_stream = dial(Destination{"127.0.0.1", 1, Transport::Tcp});
+        assert(aborted_stream);
+        assert(aborted_stream->read(&eof_b, 1) == 0);
+        aborted_stream.reset();
+
+        ::alarm(5);
+        sinbound.reset();
+        ::alarm(0);
+    }
+
+    // 4a. ShadowTLS v2 and v3 steady-state pure-downlink continuity across multiple
+    //     SO_RCVTIMEO slices without client uplink bytes, followed by true idle expiry.
+    for (int ver : {2, 3}) {
+        using namespace anytls_internal;
+        int sv[2]{-1, -1};
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+        std::shared_ptr<TransportIo> srv_tx;
+        std::shared_ptr<TransportIo> cli_tx;
+        if (ver == 2) {
+            std::array<uint8_t, 8> proof = {1, 2, 3, 4, 5, 6, 7, 8};
+            srv_tx = std::make_shared<ShadowTlsV2Transport>(sv[0]);
+            cli_tx = std::make_shared<ShadowTlsV2Transport>(sv[1], std::vector<uint8_t>{}, proof);
+        } else {
+            std::array<uint8_t, 32> rnd{};
+            for (size_t i = 0; i < 32; ++i) rnd[i] = static_cast<uint8_t>(0x21 + i);
+            srv_tx = std::make_shared<ShadowTlsV3Transport>(
+                sv[0], HmacSha1("pw", rnd, uint8_t('C')), HmacSha1("pw", rnd, uint8_t('S')));
+            cli_tx = std::make_shared<ShadowTlsV3Transport>(
+                sv[1], HmacSha1("pw", rnd, uint8_t('S')), HmacSha1("pw", rnd, uint8_t('C')));
+        }
+
+        // 70ms SO_RCVTIMEO slice, 550ms total bidirectional idle timeout.
+        srv_tx->set_steady_idle_timeouts_for_test(/*rcv_slice_ms=*/70, /*idle_ms=*/550);
+        cli_tx->set_steady_idle_timeouts_for_test(/*rcv_slice_ms=*/70, /*idle_ms=*/550);
+
+        std::atomic<bool> got_heart{false};
+        std::atomic<bool> reader_failed{false};
+        std::thread srv_reader([&]() {
+            FrameReader fr;
+            FrameHeader hdr{};
+            const uint8_t* payload = nullptr;
+            if (!fr.next(*srv_tx, hdr, payload)) {
+                reader_failed.store(true, std::memory_order_release);
+                return;
+            }
+            if (hdr.command == CmdHeartRequest && hdr.stream_id == 88) {
+                got_heart.store(true, std::memory_order_release);
+            } else {
+                reader_failed.store(true, std::memory_order_release);
+            }
+        });
+
+        const auto chunk = make_pattern(8192, static_cast<uint8_t>(0x40 + ver));
+        size_t total_down = 0;
+        std::thread cli_down_reader([&]() {
+            FrameReader fr;
+            FrameHeader hdr{};
+            const uint8_t* payload = nullptr;
+            while (total_down < 6 * chunk.size()) {
+                assert(fr.next(*cli_tx, hdr, payload));
+                assert(hdr.command == CmdPsh && hdr.stream_id == 1);
+                total_down += hdr.length;
+            }
+        });
+
+        // Stream pure downlink across ~360ms (> 5x the 70ms SO_RCVTIMEO slice) with zero uplink!
+        for (int step = 0; step < 6; ++step) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            assert(!reader_failed.load(std::memory_order_acquire));
+            assert(srv_tx->send_psh_data(1, chunk.data(), chunk.size()));
+        }
+        cli_down_reader.join();
+        assert(total_down == 6 * chunk.size());
+
+        // Now send an uplink frame (note: in v2, client's first write carries the 8B proof, so
+        // send 8B proof-consumed raw write or test post-proof steady state — for v2, server's
+        // ShadowTlsV2Transport reads ApplicationData records directly without stripping proof).
+        if (ver == 2) {
+            // Post-handshake ShadowTlsV2Transport on client without first_write_proof_
+            // frames pure AnyTLS frames directly.
+            ShadowTlsV2Transport plain_v2_writer(-1);
+            (void)plain_v2_writer;
+            auto h = encode_frame_header(CmdHeartRequest, 88, 0);
+            uint8_t rec[5 + kFrameHeaderSize] = {23, 0x03, 0x03, 0x00,
+                                                 uint8_t(kFrameHeaderSize)};
+            std::memcpy(rec + 5, h.data(), kFrameHeaderSize);
+            assert(fd_write_all(sv[1], rec, sizeof rec));
+        } else {
+            assert(cli_tx->send_frame(CmdHeartRequest, 88, nullptr, 0));
+        }
+        srv_reader.join();
+        assert(got_heart.load() && !reader_failed.load());
+
+        // When BOTH uplink and downlink stay idle past 550ms, read_some cleanly times out.
+        uint8_t idle_b = 0;
+        assert(srv_tx->read_some(&idle_b, 1) < 0);
+
+        srv_tx->close();
+        cli_tx->close();
+    }
+
+    // 4b. ShadowTLS v3 ClientHello replay cache: unit window/eviction + E2E replay fallback.
+    {
+        using namespace anytls_internal;
+        auto make_v3_ch_record = [](const std::string& pw, uint8_t seed) {
+            std::vector<uint8_t> body;
+            body.push_back(0x03);
+            body.push_back(0x03);
+            for (int i = 0; i < 32; ++i) body.push_back(static_cast<uint8_t>(seed + i));
+            body.push_back(32);
+            for (int i = 0; i < 28; ++i) body.push_back(static_cast<uint8_t>((seed ^ 0x5A) + i));
+            for (int i = 0; i < 4; ++i) body.push_back(0);
+            // Cipher suites: TLS_AES_128_GCM_SHA256
+            body.insert(body.end(), {0x00, 0x02, 0x13, 0x01, 0x01, 0x00});
+            // Minimal TLS 1.3 extensions: supported_groups (x25519), sig_algs, supported_versions, key_share
+            uint8_t xpub[32]{};
+            xpub[0] = 9;
+            std::vector<uint8_t> exts = {
+                0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d,
+                0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x08, 0x07,
+                0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04,
+                0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20,
+            };
+            exts.insert(exts.end(), xpub, xpub + 32);
+            body.push_back(static_cast<uint8_t>(exts.size() >> 8));
+            body.push_back(static_cast<uint8_t>(exts.size() & 0xFF));
+            body.insert(body.end(), exts.begin(), exts.end());
+
+            std::vector<uint8_t> hs = {0x01, static_cast<uint8_t>((body.size() >> 16) & 0xFF),
+                                       static_cast<uint8_t>((body.size() >> 8) & 0xFF),
+                                       static_cast<uint8_t>(body.size() & 0xFF)};
+            hs.insert(hs.end(), body.begin(), body.end());
+            HmacSha1 mac(pw);
+            mac.update(hs.data(), hs.size());
+            auto tag = mac.tag4();
+            std::memcpy(hs.data() + 67, tag.data(), 4);
+
+            std::vector<uint8_t> rec = {22, 0x03, 0x01, static_cast<uint8_t>(hs.size() >> 8),
+                                        static_cast<uint8_t>(hs.size() & 0xFF)};
+            rec.insert(rec.end(), hs.begin(), hs.end());
+            return rec;
+        };
+
+        ShadowTlsReplayCache cache(/*max_entries=*/3, /*window_ms=*/1000);
+        auto c1 = make_v3_ch_record("pw", 1);
+        auto c2 = make_v3_ch_record("pw", 2);
+        auto c3 = make_v3_ch_record("pw", 3);
+        auto c4 = make_v3_ch_record("pw", 4);
+        assert(cache.check_and_insert_client_hello(c1, 100));
+        assert(!cache.check_and_insert_client_hello(c1, 200));
+        // Sliding window expiry at 100 + 1000 = 1100.
+        assert(cache.check_and_insert_client_hello(c1, 1100));
+        // Bounded capacity eviction (max_entries = 3).
+        assert(cache.check_and_insert_client_hello(c2, 1200));
+        assert(cache.check_and_insert_client_hello(c3, 1200));
+        assert(cache.check_and_insert_client_hello(c4, 1200));
+        assert(!cache.check_and_insert_client_hello(c2, 1250));
+        assert(cache.check_and_insert_client_hello(c1, 1250));
+
+        // E2E ShadowTLS v3 server replay defense: 1st send gets v3-tagged encrypted handshake;
+        // replaying the identical ClientHello falls back transparently to decoy without v3 tags.
+        DecoyTlsServer decoy;
+        assert(decoy.start(cert, key));
+        Stats rstats;
+        Outbound rout;
+        AnyTlsInbound rinbound("stls-v3-replay", rout, rstats);
+        assert(rinbound.add_user({"alice", "inner"}));
+        ShadowTlsServerConfig rcfg;
+        rcfg.version = 3;
+        rcfg.password = "v3-replay-pw";
+        rcfg.handshake_host = "127.0.0.1";
+        rcfg.handshake_port = decoy.port;
+        uint16_t rport = free_port();
+        assert(rinbound.listen_shadowtls("127.0.0.1", rport, rcfg));
+
+        auto probe_v3_tag = [&](const std::vector<uint8_t>& ch_rec) -> bool {
+            int fd = dial_tcp_host("127.0.0.1", rport, nullptr, 3000);
+            assert(fd >= 0);
+            set_socket_timeouts(fd, 3000);
+            assert(fd_write_all(fd, ch_rec.data(), ch_rec.size()));
+
+            auto read_rec = [&](std::vector<uint8_t>& out) {
+                uint8_t h[5]{};
+                assert(fd_read_exact(fd, h, 5));
+                size_t blen = (size_t(h[3]) << 8) | h[4];
+                out.resize(5 + blen);
+                std::memcpy(out.data(), h, 5);
+                if (blen > 0) assert(fd_read_exact(fd, out.data() + 5, blen));
+            };
+
+            std::vector<uint8_t> sh_rec;
+            read_rec(sh_rec);
+            assert(sh_rec.size() >= 43 && sh_rec[0] == 22 && sh_rec[5] == 2);
+            std::array<uint8_t, 32> srnd{};
+            std::memcpy(srnd.data(), sh_rec.data() + 11, 32);
+
+            std::vector<uint8_t> app_rec;
+            do {
+                read_rec(app_rec);
+            } while (app_rec[0] == 20);
+            ::close(fd);
+            assert(app_rec[0] == 23 && app_rec.size() > 9);
+
+            HmacSha1 hs_mac("v3-replay-pw", srnd, std::nullopt);
+            hs_mac.update(app_rec.data() + 9, app_rec.size() - 9);
+            auto expected = hs_mac.tag4();
+            return std::memcmp(expected.data(), app_rec.data() + 5, 4) == 0;
+        };
+
+        auto captured_ch = make_v3_ch_record("v3-replay-pw", 0x77);
+        assert(probe_v3_tag(captured_ch));   // Initial handshake: authenticated v3
+        assert(!probe_v3_tag(captured_ch));  // Replay: transparently relayed to decoy
+    }
+
+    // 4c. ShadowTLS v2 h2 ALPN handling against an HTTP/2-capable TLS 1.3 decoy server
+    //     that immediately emits NewSessionTickets and an HTTP/2 SETTINGS preface on h2.
+    {
+        struct H2DecoyServer {
+            DecoyTlsServer inner;
+            static int select_alpn(SSL*, const uint8_t** out, uint8_t* out_len,
+                                   const uint8_t* in, unsigned in_len, void*) {
+                // Prefer "h2" whenever offered by the client; otherwise "http/1.1".
+                unsigned pos = 0;
+                const uint8_t* http11 = nullptr;
+                while (pos < in_len) {
+                    uint8_t plen = in[pos++];
+                    if (pos + plen > in_len) break;
+                    if (plen == 2 && std::memcmp(in + pos, "h2", 2) == 0) {
+                        *out = in + pos;
+                        *out_len = 2;
+                        return SSL_TLSEXT_ERR_OK;
+                    }
+                    if (plen == 8 && std::memcmp(in + pos, "http/1.1", 8) == 0) {
+                        http11 = in + pos;
+                    }
+                    pos += plen;
+                }
+                if (http11) {
+                    *out = http11;
+                    *out_len = 8;
+                    return SSL_TLSEXT_ERR_OK;
+                }
+                return SSL_TLSEXT_ERR_NOACK;
+            }
+        };
+
+        int h2_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(h2_lfd >= 0);
+        int yes = 1;
+        ::setsockopt(h2_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+        sockaddr_in h2_addr{};
+        h2_addr.sin_family = AF_INET;
+        h2_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t h2_len = sizeof h2_addr;
+        assert(::bind(h2_lfd, reinterpret_cast<sockaddr*>(&h2_addr), h2_len) == 0);
+        assert(::listen(h2_lfd, 32) == 0);
+        assert(::getsockname(h2_lfd, reinterpret_cast<sockaddr*>(&h2_addr), &h2_len) == 0);
+        uint16_t h2_decoy_port = ntohs(h2_addr.sin_port);
+
+        auto h2_ctx = contract_tests::tls_contract_ctx(TLS1_3_VERSION, true, cert, key);
+        SSL_CTX_set_alpn_select_cb(h2_ctx.get(), H2DecoyServer::select_alpn, nullptr);
+
+        std::atomic<bool> h2_stop{false};
+        std::thread h2_srv([&]() {
+            while (!h2_stop.load(std::memory_order_acquire)) {
+                int cfd = ::accept(h2_lfd, nullptr, nullptr);
+                if (cfd < 0) break;
+                std::thread([cfd, ctx = h2_ctx.get()]() {
+                    struct timeval tv{5, 0};
+                    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+                    ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+                    SSL* ssl = SSL_new(ctx);
+                    SSL_set_fd(ssl, cfd);
+                    if (SSL_accept(ssl) == 1) {
+                        const uint8_t* alpn_ptr = nullptr;
+                        unsigned alpn_len = 0;
+                        SSL_get0_alpn_selected(ssl, &alpn_ptr, &alpn_len);
+                        if (alpn_len == 2 && std::memcmp(alpn_ptr, "h2", 2) == 0) {
+                            // Immediately emit a 9-byte HTTP/2 empty SETTINGS frame preface!
+                            static constexpr uint8_t kH2Settings[9] = {0, 0, 0, 4, 0, 0, 0, 0, 0};
+                            (void)SSL_write(ssl, kH2Settings, sizeof kH2Settings);
+                        }
+                        uint8_t buf[1024];
+                        int n = SSL_read(ssl, buf, sizeof buf);
+                        if (n > 0) {
+                            std::string out = "H2DECOY:";
+                            out.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+                            (void)SSL_write(ssl, out.data(), static_cast<int>(out.size()));
+                        }
+                        SSL_shutdown(ssl);
+                    }
+                    ERR_clear_error();
+                    SSL_free(ssl);
+                    ::close(cfd);
+                }).detach();
+            }
+        });
+
+        Stats v2_stats;
+        Outbound v2_out;
+        AnyTlsInbound v2_inbound("stls-v2-h2", v2_out, v2_stats);
+        assert(v2_inbound.add_user({"alice", "inner-v2"}));
+        ShadowTlsServerConfig v2_scfg;
+        v2_scfg.version = 2;
+        v2_scfg.password = "outer-v2";
+        v2_scfg.handshake_host = "127.0.0.1";
+        v2_scfg.handshake_port = h2_decoy_port;
+        uint16_t v2_port = free_port();
+        assert(v2_inbound.listen_shadowtls("127.0.0.1", v2_port, v2_scfg));
+
+        // Authenticated ShadowTLS v2 landing configured with alpn={"h2", "http/1.1"}
+        // strips "h2" and relays without receiving unsolicited HTTP/2 SETTINGS bytes.
+        AnyTlsLandingConfig v2_lcfg;
+        v2_lcfg.address = "127.0.0.1";
+        v2_lcfg.port = v2_port;
+        v2_lcfg.password = "inner-v2";
+        v2_lcfg.ca_pem = cert;
+        v2_lcfg.shadowtls_version = 2;
+        v2_lcfg.shadowtls_password = "outer-v2";
+        v2_lcfg.shadowtls_sni = "localhost";
+        v2_lcfg.alpn = {"h2", "http/1.1"};
+        auto v2_dial = make_anytls_landing(v2_lcfg);
+        auto v2_stream = v2_dial(Destination{"127.0.0.1", echo_port, Transport::Tcp});
+        assert(v2_stream != nullptr);
+        auto v2_payload = make_pattern(65536, 0x6C);
+        stream_write_all(*v2_stream, v2_payload.data(), v2_payload.size());
+        assert(stream_read_exact(*v2_stream, v2_payload.size()) == v2_payload);
+        v2_stream.reset();
+
+        // External ShadowTLS v2 client that explicitly retains "h2" in ClientHello ALPN:
+        // server-side ClientFinished hold prevents H2DecoyServer from injecting SETTINGS/tickets.
+        {
+            using namespace anytls_internal;
+            SSL_CTX* ext_ctx = SSL_CTX_new(TLS_client_method());
+            SSL_CTX_set_min_proto_version(ext_ctx, TLS1_3_VERSION);
+            SSL_CTX_set_max_proto_version(ext_ctx, TLS1_3_VERSION);
+            SSL_CTX_set_verify(ext_ctx, SSL_VERIFY_NONE, nullptr);
+            static constexpr uint8_t kAlpnH2[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+            assert(SSL_CTX_set_alpn_protos(ext_ctx, kAlpnH2, sizeof kAlpnH2) == 0);
+
+            int efd = dial_tcp_host("127.0.0.1", v2_port, nullptr, 3000);
+            assert(efd >= 0);
+            set_socket_timeouts(efd, 5000);
+
+            SSL* essl = SSL_new(ext_ctx);
+            SSL_set_tlsext_host_name(essl, "localhost");
+            BIO* rbio = ::BIO_new(::BIO_s_mem());
+            BIO* wbio = ::BIO_new(::BIO_s_mem());
+            SSL_set_bio(essl, rbio, wbio);
+
+            HmacSha1 v2_mac("outer-v2");
+            std::vector<uint8_t> final_client_flight;
+            for (;;) {
+                int rc = SSL_connect(essl);
+                size_t pend = ::BIO_ctrl_pending(wbio);
+                if (pend > 0) {
+                    std::vector<uint8_t> out(pend);
+                    assert(::BIO_read(wbio, out.data(), static_cast<int>(pend)) ==
+                           static_cast<int>(pend));
+                    if (rc == 1) {
+                        // Coalesce ClientFinished with the ShadowTLS v2 proof + AnyTLS auth!
+                        final_client_flight = std::move(out);
+                    } else {
+                        assert(fd_write_all(efd, out.data(), out.size()));
+                    }
+                }
+                if (rc == 1) break;
+                assert(SSL_get_error(essl, rc) == SSL_ERROR_WANT_READ);
+                uint8_t rh[5]{};
+                assert(fd_read_exact(efd, rh, 5));
+                size_t rlen = (size_t(rh[3]) << 8) | rh[4];
+                std::vector<uint8_t> rec(5 + rlen);
+                std::memcpy(rec.data(), rh, 5);
+                if (rlen > 0) assert(fd_read_exact(efd, rec.data() + 5, rlen));
+                v2_mac.update(rec.data(), rec.size());
+                assert(::BIO_write(rbio, rec.data(), static_cast<int>(rec.size())) ==
+                       static_cast<int>(rec.size()));
+            }
+            const uint8_t* negotiated = nullptr;
+            unsigned negotiated_len = 0;
+            SSL_get0_alpn_selected(essl, &negotiated, &negotiated_len);
+            assert(negotiated_len == 2 && std::memcmp(negotiated, "h2", 2) == 0);
+            SSL_free(essl);
+            SSL_CTX_free(ext_ctx);
+
+            auto proof = v2_mac.tag8();
+            auto pw_hash = sha256_bytes("inner-v2", 8);
+            std::vector<uint8_t> inner_bytes(pw_hash.begin(), pw_hash.end());
+            inner_bytes.push_back(0);
+            inner_bytes.push_back(0);
+            static constexpr char kSet[] = "v=2";
+            append_frame(inner_bytes, CmdSettings, 0, reinterpret_cast<const uint8_t*>(kSet), 3);
+            append_frame(inner_bytes, CmdHeartRequest, 55, nullptr, 0);
+
+            ShadowTlsV2Transport ext_tr(efd, {}, proof);
+            assert(fd_write_all(efd, final_client_flight.data(), final_client_flight.size()));
+            assert(ext_tr.write_all(inner_bytes.data(), inner_bytes.size()));
+
+            FrameReader fr;
+            FrameHeader fh{};
+            const uint8_t* fp = nullptr;
+            bool saw_srv_settings = false;
+            bool saw_heart_55 = false;
+            while (!saw_srv_settings || !saw_heart_55) {
+                assert(fr.next(ext_tr, fh, fp));
+                if (fh.command == CmdServerSettings) saw_srv_settings = true;
+                if (fh.command == CmdHeartResponse && fh.stream_id == 55) saw_heart_55 = true;
+            }
+            ext_tr.close();
+        }
+
+        // Unauthenticated h2 TLS 1.3 client falls back transparently, negotiates "h2",
+        // and receives both the HTTP/2 SETTINGS preface and decoy reply.
+        {
+            SSL_CTX* uctx = SSL_CTX_new(TLS_client_method());
+            SSL_CTX_set_verify(uctx, SSL_VERIFY_NONE, nullptr);
+            static constexpr uint8_t kAlpnH2[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+            assert(SSL_CTX_set_alpn_protos(uctx, kAlpnH2, sizeof kAlpnH2) == 0);
+            int ufd = anytls_internal::dial_tcp_host("127.0.0.1", v2_port, nullptr, 3000);
+            assert(ufd >= 0);
+            anytls_internal::set_socket_timeouts(ufd, 5000);
+            SSL* ussl = SSL_new(uctx);
+            SSL_set_tlsext_host_name(ussl, "localhost");
+            SSL_set_fd(ussl, ufd);
+            assert(SSL_connect(ussl) == 1);
+            const uint8_t* sel = nullptr;
+            unsigned sel_len = 0;
+            SSL_get0_alpn_selected(ussl, &sel, &sel_len);
+            assert(sel_len == 2 && std::memcmp(sel, "h2", 2) == 0);
+            uint8_t preface[9]{};
+            assert(ssl_read_exact(ussl, preface, sizeof preface));
+            static constexpr uint8_t kExpectedPreface[9] = {0, 0, 0, 4, 0, 0, 0, 0, 0};
+            assert(std::memcmp(preface, kExpectedPreface, 9) == 0);
+            const std::string ping = "fallback-h2";
+            assert(ssl_write_all(ussl, reinterpret_cast<const uint8_t*>(ping.data()), ping.size()));
+            std::vector<uint8_t> rep(8 + ping.size());
+            assert(ssl_read_exact(ussl, rep.data(), rep.size()));
+            assert(std::string(rep.begin(), rep.end()) == "H2DECOY:" + ping);
+            SSL_shutdown(ussl);
+            SSL_free(ussl);
+            ::close(ufd);
+            SSL_CTX_free(uctx);
+        }
+
+        h2_stop.store(true, std::memory_order_release);
+        ::shutdown(h2_lfd, SHUT_RDWR);
+        ::close(h2_lfd);
+        h2_srv.join();
+    }
+
     std::printf("anytls inbound + landing + shadowtls v1/v2/v3 end-to-end tests ok\n");
     return 0;
 }
