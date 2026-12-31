@@ -37,6 +37,7 @@ flowchart TB
     OUT --> LAND --> RMT
     SESS & LAND --> RING
     LAND --> WIRE
+    SESS --> REACTOR["src/relay_reactor.cpp<br/>epoll / kqueue"]
 ```
 
 The handshake server participates in the outer ShadowTLS exchange. Only `kerlico-outbound` dials the requested destination.
@@ -48,7 +49,7 @@ The handshake server participates in the outer ShadowTLS exchange. Only `kerlico
 | `src/byte_ring.hpp` | Bounded receive buffers shared by inbound and landing streams |
 | `src/wire.cpp`, `src/wire.hpp` | Frame codec and UoT v1/v2 encapsulation (`kerlico::anytls_internal`) |
 | `src/shadowtls.cpp`, `src/shadowtls.hpp` | ShadowTLS v1/v2/v3 handshake relay, SNI checks and v2/v3 HMAC authentication (`kerlico::anytls_internal`) |
-| `src/relay_reactor.hpp` | `AnyTlsRelayReactor` manages native TCP and UDP descriptors |
+| `src/relay_reactor.hpp`, `src/relay_reactor.cpp` | `AnyTlsRelayReactor` manages native TCP and UDP descriptors |
 | `src/module.cpp` | `kerlico::modules::anytls()` parses inbound and landing JSON |
 
 ## 4. Wire format
@@ -145,6 +146,8 @@ Completed TLS 1.3 connections (`0x1301`, `0x1302`, `0x1303`) flush any deferred 
 
 Native TCP and UDP targets opened by `Outbound::dial_native` are adopted onto `AnyTlsRelayReactor` (`4` lazy `1 MiB`-stack `CompactThread` shards pinned by `SessionTable*`, using `epoll` on Linux and `kqueue` on macOS/BSD).
 
+Each shard’s `Poller` owns its poll descriptor and wake pipe until the worker joins. Token `0` identifies the command pipe. Other tokens identify registrations, so a late command cannot affect a new flow that reuses a descriptor. The shard flushes the last data batch before sending `CmdFin`.
+
 Adopted TCP streams drain `initial_uplink` + pre-adoption queue under `table->mutex` -> `mutex_` -> `Shard::mu_`, write uplink directly to `target_fd` (spilling into `ContiguousByteRing` on `EAGAIN`, deferring `SHUT_WR` on peer `CmdFin` until the spill empties), and emit per-direction `CmdFin` once on target EOF. Downlink reads use `readv` directly into `TransportIo::cork_buf_` with 7-byte header gaps (`cork_recv_tcp`) and `recv` directly into `cork_buf_` when `kqueue` reports `ev.data <= max_dgram` (`cork_recv_udp`).
 
 Adopted UoT legs send uplink datagrams inline without `std::vector` allocations or condition-variable wakeups. Connect-mode UoT streams cache `uot_connect_leg` with an atomic `closed_flag_` and `accounts_epoch_` check.
@@ -209,7 +212,7 @@ The `anytls` test executable covers the following cases.
 | ShadowTLS | `test_shadowtls_all_versions` checks v1/v2/v3 landing TCP and UDP, TLS 1.2/1.3 fallback, unmatched SNI, incorrect inner passwords and incorrect v2/v3 outer passwords |
 | Startup and shutdown | listener teardown with incomplete handshakes and injected launch failures for listeners, connections, TCP streams and UoT targets |
 | Framing | split/coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close |
-| Reactor | reactor contract tests (pending FIN + sibling, 8x TCP+UDP stop with immediate FD equality, blocked-carrier stop) |
+| Reactor | per-owner retirement on a shared shard, stale command tokens, reactor contract tests (pending FIN + sibling, 8x TCP+UDP stop with immediate FD equality, blocked-carrier stop) |
 | TLS control | TLS 1.2/1.3 control peer tests (`NewSessionTicket`, unrequested/requested `KeyUpdate`, 997-byte reads, clean `close_notify`, fatal alert) |
 | Limits and lifecycle | hardening regressions (duplicate `CmdSyn` protocol-error teardown, `256`-stream cap, oversized/amplified `CmdUpdatePaddingScheme` rejection, server-first `close_write()` preserving uplink `read()` + `abort()`, ShadowTLS v2/v3 steady-state downlink continuity, ShadowTLS v3 `ClientHello` replay cache, ShadowTLS v2 `h2` ALPN handling) |
 

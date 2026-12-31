@@ -37,6 +37,7 @@ flowchart TB
     OUT --> LAND --> RMT
     SESS & LAND --> RING
     LAND --> WIRE
+    SESS --> REACTOR["src/relay_reactor.cpp<br/>epoll / kqueue"]
 ```
 
 握手服务器参与外层 ShadowTLS 握手。只有 `kerlico-outbound` 负责连接请求中的目标。
@@ -48,7 +49,7 @@ flowchart TB
 | `src/byte_ring.hpp` | 入站流和落地流共用的有界接收缓冲区 |
 | `src/wire.cpp`, `src/wire.hpp` | 帧编解码和 UoT v1/v2 封装（`kerlico::anytls_internal`） |
 | `src/shadowtls.cpp`, `src/shadowtls.hpp` | ShadowTLS v1/v2/v3 握手转发、SNI 检查和 v2/v3 HMAC 认证（`kerlico::anytls_internal`） |
-| `src/relay_reactor.hpp` | `AnyTlsRelayReactor` 管理原生 TCP 和 UDP 描述符 |
+| `src/relay_reactor.hpp`, `src/relay_reactor.cpp` | `AnyTlsRelayReactor` 管理原生 TCP 和 UDP 描述符 |
 | `src/module.cpp` | `kerlico::modules::anytls()` 解析入站和落地 JSON 配置 |
 
 ## 4. 报文格式
@@ -145,6 +146,8 @@ TLS 1.3 连接（`0x1301`、`0x1302`、`0x1303`）完成握手后，先发送延
 
 `Outbound::dial_native` 打开的原生 TCP 和 UDP 目标由 `AnyTlsRelayReactor` 接管。它按 `SessionTable*` 固定到 `4` 个按需启动的 `CompactThread` 分片之一，每个线程栈为 `1 MiB`。Linux 使用 `epoll`，macOS/BSD 使用 `kqueue`。
 
+每个分片的 `Poller` 持有轮询描述符和唤醒管道，直到工作线程退出。令牌 `0` 专用于唤醒命令队列。其他令牌标识一次注册，流结束后即使系统复用其描述符，迟到的命令也不会作用于新流。分片先写出最后一批数据，再发送 `CmdFin`。
+
 已接管的 TCP 流按 `table->mutex` → `mutex_` → `Shard::mu_` 的锁顺序排空 `initial_uplink` 和接管前队列，再将上行直接写入 `target_fd`。遇到 `EAGAIN` 时，剩余数据转入 `ContiguousByteRing`。收到对端 `CmdFin` 时，等缓冲区排空后再执行 `SHUT_WR`。目标端 EOF 时，每个方向只发送一次 `CmdFin`。下行通过 `readv` 直接读入 `TransportIo::cork_buf_`，预留 7 字节帧头（`cork_recv_tcp`）。当 `kqueue` 报告 `ev.data <= max_dgram` 时，`recv` 直接读入 `cork_buf_`（`cork_recv_udp`）。
 
 已接管的 UoT 目标直接发送上行数据报，无需分配 `std::vector` 或唤醒条件变量。固定目标模式缓存 `uot_connect_leg`，并检查原子变量 `closed_flag_` 和 `accounts_epoch_`。
@@ -209,7 +212,7 @@ ShadowTLS v3 在 `TransportIo` 中设置 `max_psh_data_ = 16,373`，使每个 `7
 | ShadowTLS | `test_shadowtls_all_versions` 验证 v1/v2/v3 落地 TCP 和 UDP、TLS 1.2/1.3 回退、SNI 不匹配、内层密码错误及 v2/v3 外层密码错误 |
 | 启动与关闭 | 握手未完成时关闭监听器，注入监听器、连接、TCP 流和 UoT 目标的启动失败 |
 | 帧处理 | 拆帧和合帧、最大长度与截断载荷、有界批处理、其他流继续传输，以及原生连接半关闭时的排队数据 |
-| 事件循环 | 待发送的 FIN 和其他流、8 次 TCP+UDP 停止后描述符计数立即恢复，以及外层连接阻塞时停止 |
+| 事件循环 | 同分片中按会话移除流、忽略过期令牌、待发送的 FIN 和其他流、8 次 TCP+UDP 停止后描述符计数立即恢复，以及外层连接阻塞时停止 |
 | TLS 控制消息 | TLS 1.2/1.3 对端控制测试（`NewSessionTicket`、请求和未请求对端更新的 `KeyUpdate`、997 字节读取、正常 `close_notify` 和致命告警） |
 | 限制和生命周期 | 重复 `CmdSyn` 导致协议错误并关闭会话、`256` 条流上限、拒绝超大或产生过量填充的 `CmdUpdatePaddingScheme`、服务端先调用 `close_write()` 后保留上行 `read()` 及 `abort()`、ShadowTLS v2/v3 持续下行、ShadowTLS v3 的 `ClientHello` 重放缓存和 ShadowTLS v2 的 `h2` ALPN 处理 |
 
