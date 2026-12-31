@@ -2,7 +2,7 @@
 
 /// AnyTLS server inbound and landing client dialer, following the official
 /// protocol specification (anytls-go / mihomo / sing-box) and ShadowTLS v1/v2/v3
-/// outer carriers (docs/project.md §1.1 combinations #5 and #6):
+/// outer carriers. See docs/design.md.
 ///   Carrier: TLS 1.2/1.3 or ShadowTLS v1/v2/v3 (with transparent fallback)
 ///   Auth:    sha256(password)[32] | padding0-len(BE16) | zero_padding
 ///   Frames:  command(u8) | streamId(BE32) | length(BE16) | data[length]
