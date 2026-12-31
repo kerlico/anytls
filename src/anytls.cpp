@@ -168,35 +168,47 @@ public:
                                  int idle_timeout_sec,
                                  const uint8_t* initial_uplink = nullptr,
                                  size_t initial_uplink_len = 0) override {
-        if (target_fd < 0 || !reactor_) return false;
+        if (target_fd < 0) return false;
+
+        // CmdSynAck can reach the peer before the dial worker gets here.
+        // A retired stream must consume the socket: returning false starts
+        // a blocking relay whose downlink the dead session cannot interrupt.
+        auto close_late_target = [&] {
+            ::close(target_fd);
+            adopted_.store(true, std::memory_order_release);
+            return true;
+        };
         auto tbl = table_.lock();
         auto entry = entry_.lock();
-        if (!tbl || !entry) return false;
+        if (!tbl || !entry) return close_late_target();
 
-        // Pre-initialize the shard before mutating socket flags or sending bytes.
         AnyTlsRelayReactor::Shard* shard = nullptr;
-        try {
-            shard = &reactor_->shard(tbl.get());
-        } catch (...) {
-            return false;
+        if (reactor_) {
+            try {
+                shard = &reactor_->shard(tbl.get());
+            } catch (...) {
+                // Only a live stream can fall back to the SDK relay.
+            }
         }
 
-        // Lock hierarchy: tbl->mutex -> mutex_ -> Shard::mu_.
-        // Keeping tbl->mutex across shard->add guarantees teardown's
-        // close_owner_sync sees every adopted stream without a race.
+        // Hold the table lock through registration so close_owner_sync
+        // cannot miss a stream. Lock order: table, stream, shard queue.
         bool send_fin_after = false;
         bool adopted_dead = false;
         {
             std::lock_guard<std::mutex> tlock(tbl->mutex);
-            if (tbl->closing) return false;
-            auto current = tbl->find_locked(stream_id_);
-            if (current != entry) return false;
-
-            const int orig_flags = ::fcntl(target_fd, F_GETFL, 0);
-            if (orig_flags < 0) return false;
+            if (tbl->closing || tbl->find_locked(stream_id_) != entry) {
+                return close_late_target();
+            }
 
             std::lock_guard<std::mutex> slock(mutex_);
-            if (local_closed_ || adopted_.load(std::memory_order_relaxed)) return false;
+            if (local_closed_) {
+                tbl->erase_if_same_locked(stream_id_, entry);
+                return close_late_target();
+            }
+            if (!shard || adopted_.load(std::memory_order_relaxed)) return false;
+            const int orig_flags = ::fcntl(target_fd, F_GETFL, 0);
+            if (orig_flags < 0) return false;
 
             if (::fcntl(target_fd, F_SETFL, orig_flags | O_NONBLOCK) != 0) return false;
 
@@ -1062,6 +1074,52 @@ void erase_udp_leg_if_same(const std::weak_ptr<ServerStreamEntry>& weak_entry,
 }
 
 }  // namespace
+
+#ifdef KERLICO_ANYTLS_TESTS
+// Exercise the private stream after each teardown transition without
+// relying on the relative timing of the reader and dial worker.
+namespace anytls_internal {
+void check_tcp_adoption_states(void (*verify)(InboundStream&, bool)) {
+    auto reactor = AnyTlsRelayReactor::acquire();
+    auto table = std::make_shared<AnyTlsSessionTable>();
+    auto entry = std::make_shared<ServerStreamEntry>();
+    table->try_insert_locked(9, entry);
+    auto make_stream = [&] {
+        return std::make_shared<AnyTlsTcpStream>(9, nullptr, reactor, table, entry);
+    };
+    auto closed = make_stream();
+    closed->close_locally();
+    verify(*closed, true);
+
+    table->clear_locked();
+    auto replaced = make_stream();
+    table->try_insert_locked(9, std::make_shared<ServerStreamEntry>());
+    verify(*replaced, true);
+
+    table->clear_locked();
+    table->try_insert_locked(9, entry);
+    auto late = make_stream();
+    late->close_from_peer();
+    table->closing = true;
+    table->clear_locked();
+    verify(*late, true);
+
+    auto expired = make_stream();
+    entry.reset();
+    table.reset();
+    verify(*expired, true);
+
+    // Without a reactor a live, half-closed stream still needs SDK downlink.
+    reactor.reset();
+    table = std::make_shared<AnyTlsSessionTable>();
+    entry = std::make_shared<ServerStreamEntry>();
+    table->try_insert_locked(9, entry);
+    auto fallback = make_stream();
+    fallback->close_from_peer();
+    verify(*fallback, false);
+}
+}  // namespace anytls_internal
+#endif
 
 // ------------------------------------------------------------ AnyTlsInbound -
 

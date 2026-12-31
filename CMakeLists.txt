@@ -25,6 +25,7 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 
 if(KERLICO_BUILD_TESTS)
+  target_compile_definitions(kerlico-anytls PRIVATE KERLICO_ANYTLS_TESTS)
   kerlico_test_certificate()
   kerlico_add_test(anytls SOURCES tests/anytls.cpp LIBS kerlico-anytls kerlico-ssl)
 endif()

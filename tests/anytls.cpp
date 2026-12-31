@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -34,6 +35,10 @@
 #else
 #include <dirent.h>
 #endif
+
+namespace kerlico::anytls_internal {
+void check_tcp_adoption_states(void (*verify)(InboundStream&, bool));
+}
 
 using namespace kerlico;
 
@@ -1901,6 +1906,29 @@ int count_open_fds() {
 #endif
 }
 
+void test_late_tcp_adoption() {
+    const int baseline = count_open_fds();
+    check_tcp_adoption_states([](InboundStream& stream, bool terminal) {
+        int pair[2];
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        const uint8_t payload = 42;
+        const bool taken = stream.try_adopt_native_tcp_fd(pair[0], {}, 300, &payload, 1);
+        assert(taken == terminal);
+        uint8_t byte{};
+        if (terminal) {
+            assert(::fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+            assert(::recv(pair[1], &byte, 1, MSG_DONTWAIT) == 0);
+        } else {
+            assert(::fcntl(pair[0], F_GETFD) >= 0);
+            assert(::send(pair[0], &payload, 1, 0) == 1);
+            assert(::recv(pair[1], &byte, 1, MSG_DONTWAIT) == 1 && byte == payload);
+            ::close(pair[0]);
+        }
+        ::close(pair[1]);
+    });
+    assert(count_open_fds() == baseline);
+}
+
 void test_shard_owner_retirement() {
     using Reactor = AnyTlsRelayReactor;
     struct Probe final : Reactor::Flow {
@@ -2335,6 +2363,7 @@ int main() {
     std::string key = load_test_artifact("test-cert.key");
     assert(!cert.empty() && !key.empty());
 
+    contract_tests::test_late_tcp_adoption();
     contract_tests::test_shard_owner_retirement();
     contract_tests::run_all(cert, key);
 

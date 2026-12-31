@@ -126,6 +126,8 @@ stateDiagram-v2
 
 落地端每条流最多发送一次 `CmdFin`。TCP 的 `close_write()` 保留排队的回复，UoT 的 `close_write()` 丢弃未读的数据报并唤醒读取线程。`abort()` 和析构都会从会话中移除该流，只有析构时才归还连接池中的流名额。
 
+与直连目标建立 TCP 连接后，客户端可能在事件分片接管套接字之前就收到 `CmdSynAck`。若此时会话已关闭、流已结束或流 ID 已被其他流复用，拨号线程会接管并立即关闭迟到的套接字，不会启动阻塞式转发。单独收到 `CmdFin` 只关闭上行方向，仍可接收目标的回复。
+
 ## 6. 数据面
 
 ```mermaid
@@ -212,7 +214,7 @@ ShadowTLS v3 在 `TransportIo` 中设置 `max_psh_data_ = 16,373`，使每个 `7
 | ShadowTLS | `test_shadowtls_all_versions` 验证 v1/v2/v3 落地 TCP 和 UDP、TLS 1.2/1.3 回退、SNI 不匹配、内层密码错误及 v2/v3 外层密码错误 |
 | 启动与关闭 | 握手未完成时关闭监听器，注入监听器、连接、TCP 流和 UoT 目标的启动失败 |
 | 帧处理 | 拆帧和合帧、最大长度与截断载荷、有界批处理、其他流继续传输，以及原生连接半关闭时的排队数据 |
-| 事件循环 | 同分片中按会话移除流、忽略过期令牌、待发送的 FIN 和其他流、8 次 TCP+UDP 停止后描述符计数立即恢复，以及外层连接阻塞时停止 |
+| 事件循环 | 会话关闭或流 ID 复用后接管迟到的套接字、同分片中按会话移除流、忽略过期令牌、待发送的 FIN 和其他流、8 次 TCP+UDP 停止后描述符计数立即恢复，以及外层连接阻塞时停止 |
 | TLS 控制消息 | TLS 1.2/1.3 对端控制测试（`NewSessionTicket`、请求和未请求对端更新的 `KeyUpdate`、997 字节读取、正常 `close_notify` 和致命告警） |
 | 限制和生命周期 | 重复 `CmdSyn` 导致协议错误并关闭会话、`256` 条流上限、拒绝超大或产生过量填充的 `CmdUpdatePaddingScheme`、服务端先调用 `close_write()` 后保留上行 `read()` 及 `abort()`、ShadowTLS v2/v3 持续下行、ShadowTLS v3 的 `ClientHello` 重放缓存和 ShadowTLS v2 的 `h2` ALPN 处理 |
 

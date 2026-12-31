@@ -126,6 +126,8 @@ On shutdown, the SDK `StopPipe` wakes the accept thread even on platforms where 
 
 The landing sends at most one `CmdFin` per stream. TCP `close_write()` preserves queued replies. UoT `close_write()` discards unread datagrams and wakes the reader. Both `abort()` and destruction remove the stream from the session, but only destruction releases its pool slot.
 
+The peer can receive `CmdSynAck` before the reactor adopts a newly connected TCP target. If the session is closing, the stream has retired or its ID has been reused, the dial worker takes ownership and closes that socket immediately. It skips the blocking relay. A peer `CmdFin` alone only ends uplink and still allows target replies.
+
 ## 6. Data plane
 
 ```mermaid
@@ -212,7 +214,7 @@ The `anytls` test executable covers the following cases.
 | ShadowTLS | `test_shadowtls_all_versions` checks v1/v2/v3 landing TCP and UDP, TLS 1.2/1.3 fallback, unmatched SNI, incorrect inner passwords and incorrect v2/v3 outer passwords |
 | Startup and shutdown | listener teardown with incomplete handshakes and injected launch failures for listeners, connections, TCP streams and UoT targets |
 | Framing | split/coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close |
-| Reactor | per-owner retirement on a shared shard, stale command tokens, reactor contract tests (pending FIN + sibling, 8x TCP+UDP stop with immediate FD equality, blocked-carrier stop) |
+| Reactor | late adoption after teardown or stream ID reuse, per-owner retirement on a shared shard, stale command tokens, reactor contract tests (pending FIN + sibling, 8x TCP+UDP stop with immediate FD equality, blocked-carrier stop) |
 | TLS control | TLS 1.2/1.3 control peer tests (`NewSessionTicket`, unrequested/requested `KeyUpdate`, 997-byte reads, clean `close_notify`, fatal alert) |
 | Limits and lifecycle | hardening regressions (duplicate `CmdSyn` protocol-error teardown, `256`-stream cap, oversized/amplified `CmdUpdatePaddingScheme` rejection, server-first `close_write()` preserving uplink `read()` + `abort()`, ShadowTLS v2/v3 steady-state downlink continuity, ShadowTLS v3 `ClientHello` replay cache, ShadowTLS v2 `h2` ALPN handling) |
 
