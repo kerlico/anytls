@@ -2253,6 +2253,33 @@ void run_all(const std::string& cert, const std::string& key) {
         test_tls_control_peer(cert, key, TLS1_3_VERSION, server, true);
     }
     assert(count_open_fds() == start);
+
+    // Duplicate CmdSyn on an adopted native TCP stream after client half-close (CmdFin)
+    // while downlink is still open must be rejected and release all descriptors once the
+    // sole live AnyTlsInbound drops its AnyTlsRelayReactor reference.
+    {
+        Origin held_target;
+        const int baseline_fds = count_open_fds();
+        LiveNode node(cert, key, false);
+        {
+            TestClient cli(node.port);
+            authenticate_peer(cli);
+            SSL* s = cli.raw_ssl();
+            open_target(s, 9, held_target);
+            assert(send_frame(s, kCmdFin, 9, nullptr, 0));
+            assert(send_frame(s, kCmdSyn, 9, nullptr, 0));
+            Frame alert_frame{};
+            std::vector<uint8_t> alert_body;
+            assert(read_frame(s, alert_frame, alert_body));
+            assert(alert_frame.command == CmdAlert && !alert_body.empty());
+            uint8_t eof_byte = 0;
+            assert(SSL_read(s, &eof_byte, 1) == 0);
+            uint8_t target_eof = 0;
+            assert(::recv(held_target.fd, &target_eof, 1, 0) == 0);
+        }
+        node.stop(baseline_fds);
+    }
+    assert(count_open_fds() == start);
 }
 }  // namespace contract_tests
 
@@ -2481,32 +2508,6 @@ int main() {
         dup_inbound.reset();
         ::alarm(0);
         assert(contract_tests::count_open_fds() == fds_before);
-    }
-
-    // 1b. Duplicate CmdSyn on an adopted native TCP stream AFTER client half-close (CmdFin)
-    //     while downlink is still open must also be rejected and tear down cleanly.
-    {
-        contract_tests::Origin held_target;
-        const int baseline_fds = contract_tests::count_open_fds();
-        contract_tests::LiveNode node(cert, key, false);
-        {
-            TestClient cli(node.port);
-            contract_tests::authenticate_peer(cli);
-            SSL* s = cli.raw_ssl();
-            contract_tests::open_target(s, 9, held_target);
-            assert(send_frame(s, kCmdFin, 9, nullptr, 0));
-            // Stream 9 downlink is still active on the reactor; reusing sid=9 is a protocol error.
-            assert(send_frame(s, kCmdSyn, 9, nullptr, 0));
-            Frame alert_frame{};
-            std::vector<uint8_t> alert_body;
-            assert(read_frame(s, alert_frame, alert_body));
-            assert(alert_frame.command == anytls_internal::CmdAlert && !alert_body.empty());
-            uint8_t eof_byte = 0;
-            assert(SSL_read(s, &eof_byte, 1) == 0);
-            uint8_t target_eof = 0;
-            assert(::recv(held_target.fd, &target_eof, 1, 0) == 0);
-        }
-        node.stop(baseline_fds);
     }
 
     // 1c. Per-session CmdSyn concurrency cap (256 active streams): stream 257 is rejected
