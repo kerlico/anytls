@@ -1,5 +1,5 @@
 # kerlico/anytls — builds standalone (top level) or as a submodule of kerlico/kerlico.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(kerlico-anytls LANGUAGES C CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -9,6 +9,7 @@ option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 
 add_library(kerlico-anytls STATIC
   src/anytls.cpp
+  src/landing.cpp
   src/wire.cpp
   src/shadowtls.cpp
   src/module.cpp)

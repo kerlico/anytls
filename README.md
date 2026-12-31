@@ -1,29 +1,36 @@
 # kerlico/anytls
 
-AnyTLS server inbound and landing dialer for [Kerlico](https://github.com/kerlico/kerlico), interoperable with anytls-go / mihomo / sing-box:
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-- **`AnyTLS + TLS`**: one TLS carrier multiplexing many streams, sha256 password auth, heartbeats, `cmdWaste` padding, and UDP-over-TCP (sing UoT v1 / v2).
-- **`AnyTLS + ShadowTLS v1/v2/v3`**: the AnyTLS session behind a ShadowTLS outer carrier, with strict SNI (v3) and transparent fallback of unauthenticated clients to the handshake server.
-- **Landing**: AnyTLS over TLS or ShadowTLS, with CA pinning, SNI and ALPN.
+[Kerlico](https://github.com/kerlico/kerlico) uses `anytls` for both the AnyTLS inbound and the landing dialer. The module targets anytls-go, mihomo and sing-box.
 
-Server inbound alias: `anytls`. Landing role: yes.
+- Multiplex TCP streams over TLS 1.2/1.3 with SHA-256 password authentication, heartbeats and `CmdWaste` padding.
+- Relay UDP over TCP with sing UoT v1 or v2.
+- Use ShadowTLS v1, v2 or v3 as the outer carrier. The inbound supports an SNI allowlist and transparent fallback to the handshake server.
+- Configure a custom CA, SNI and ALPN on the landing.
 
-## Build and test
+## Build, test and run
+
+Use CMake 3.22 or newer and a C++20 compiler. Run these commands from the repository root with a Kerlico checkout at `../kerlico`. To fetch the SDK instead, use a fresh build directory and omit `-DKERLICO_SDK_DIR`. Select a branch or tag with `-DKERLICO_SDK_REF` (default `main`).
 
 ```bash
-cmake -S . -B build -DKERLICO_SDK_DIR=<path to a kerlico checkout>   # omit to fetch kerlico/kerlico
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKERLICO_SDK_DIR="$PWD/../kerlico"
 cmake --build build -j8
-ctest --test-dir build --output-on-failure
-./build/kerlico-anytls-server -t -c examples/config.json   # check a config
+ctest --test-dir build --output-on-failure --no-tests=error
+./build/kerlico-anytls-server --version
+./build/kerlico-anytls-server -t -c examples/config.json
+```
+
+The standalone server accepts the same configuration format as `kerlico-server`. Replace every `REPLACE_ME` in [the example configuration](examples/config.json) before starting the server. The server resolves `cert.pem` and `key.pem` relative to its working directory. Supply your certificate and key there or change the paths in the configuration.
+
+```bash
 ./build/kerlico-anytls-server -c examples/config.json
 ```
 
-The example config expects `cert.pem` / `key.pem` next to it; replace them with your own certificate and key.
-
 ## Documentation
 
-- [docs/design.md](docs/design.md): wire format, lifecycle, configuration.
-- [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md): overall design.
+- [Protocol design](docs/design.md) covers the wire format, lifecycle, data plane and configuration.
+- [Kerlico architecture](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md)
 
 ## License
 

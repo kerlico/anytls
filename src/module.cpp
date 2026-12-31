@@ -1,5 +1,5 @@
 // AnyTLS module entry point: `AnyTLS + TLS` and `AnyTLS + ShadowTLS v1/v2/v3`
-// inbounds plus the AnyTLS landing. See docs/architecture.md.
+// inbounds plus the AnyTLS landing. See docs/design.md.
 
 #include "kerlico/module/module.hpp"
 #include "anytls.hpp"

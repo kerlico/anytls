@@ -1040,6 +1040,11 @@ void test_pooled_tail_and_sibling(uint16_t tls_port, uint16_t echo_port) {
     assert(stream_read_exact(*slow, tail.size()) == tail);
     uint8_t byte;
     assert(slow->read(&byte, 1) == 0);
+    slow->abort();
+    slow->abort();
+    slow.reset();
+    stream_write_all(*fast, ping.data(), ping.size());
+    assert(stream_read_exact(*fast, ping.size()) == ping);
     ::close(source);
 }
 
@@ -2414,6 +2419,8 @@ int main() {
         auto payload = make_pattern(32768, 0x5A);
         stream_write_all(*stream, payload.data(), payload.size());
         stream->close_write();
+        stream->close_write();
+        assert(stream->write(payload.data(), 1) == 0);
         auto reply = stream_read_exact(*stream, payload.size());
         assert(reply == payload);
         stream.reset();
