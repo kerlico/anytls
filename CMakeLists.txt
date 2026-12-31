@@ -10,6 +10,7 @@ option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 add_library(kerlico-anytls STATIC
   src/anytls.cpp
   src/landing.cpp
+  src/relay_reactor.cpp
   src/wire.cpp
   src/shadowtls.cpp
   src/module.cpp)

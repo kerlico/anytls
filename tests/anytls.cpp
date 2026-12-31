@@ -1,13 +1,5 @@
-// AnyTLS inbound + landing client end-to-end tests:
-//   1. Baseline official wire format client (TLS + sha256 auth + session frames)
-//   2. Split auth header, cmdWaste, cmdHeartRequest/Response, v=2 negotiation,
-//      multiple concurrent streams on a single session, UoT v1 & v2 non-connect, IPv6
-//   3. make_anytls_landing <-> AnyTlsInbound over TLS (TCP, UoT v2 UDP, CA verify,
-//      large transfers, wrong password rejection, node -> Outbound landing -> node)
-//   4. AnyTLS + ShadowTLS v1, v2, and v3: authenticated E2E TCP/UDP relay AND
-//      transparent fallback of unauthenticated TLS clients to the handshake server.
-
 #include "anytls.hpp"
+#include "relay_reactor.hpp"
 #include "shadowtls.hpp"
 #include "wire.hpp"
 
@@ -26,6 +18,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
@@ -1908,6 +1901,54 @@ int count_open_fds() {
 #endif
 }
 
+void test_shard_owner_retirement() {
+    using Reactor = AnyTlsRelayReactor;
+    struct Probe final : Reactor::Flow {
+        int fd{-1};
+        std::promise<bool> retired;
+        bool expired(int64_t) const override { return false; }
+        int on_event(int events, int64_t, int64_t, AlignedRawBuf&, Reactor::CorkList&) override {
+            assert(events & Reactor::kEvRead);
+            char byte{};
+            assert(::read(fd, &byte, 1) == 1 && byte == 'b');
+            return Reactor::kRetire;
+        }
+        void retire(bool fin) override {
+            assert(fd >= 0 && ::close(fd) == 0);
+            fd = -1;
+            retired.set_value(fin);
+        }
+    };
+
+    const auto baseline = count_open_fds();
+    {
+        Reactor::Shard shard;
+        auto first = std::make_shared<Probe>();
+        auto second = std::make_shared<Probe>();
+        auto a = first->retired.get_future();
+        auto b = second->retired.get_future();
+        int one[2], two[2];
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, one) == 0);
+        assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, two) == 0);
+        first->fd = one[0];
+        second->fd = two[0];
+        const auto stale = shard.add(first.get(), first->fd, first, false);
+        shard.add(second.get(), second->fd, second, false);
+        shard.close_owner_sync(first.get());
+        assert(a.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+        assert(!a.get());
+        // Late commands for a retired token must not close its sibling.
+        shard.enable_write(stale);
+        shard.update_interest(stale, Reactor::kRetire);
+        assert(::write(two[1], "b", 1) == 1);
+        assert(b.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        assert(b.get());
+        ::close(one[1]);
+        ::close(two[1]);
+    }
+    assert(count_open_fds() == baseline);
+}
+
 struct Origin {
     int fd;
     uint16_t port;
@@ -2294,6 +2335,7 @@ int main() {
     std::string key = load_test_artifact("test-cert.key");
     assert(!cert.empty() && !key.empty());
 
+    contract_tests::test_shard_owner_retirement();
     contract_tests::run_all(cert, key);
 
     uint16_t echo_port = start_echo();
