@@ -497,11 +497,16 @@ std::vector<uint8_t> build_shadow_tls13_client_hello(
         add_ext(0x000d, body);
     }
 
-    // 0x0010 ALPN (defaults to ["h2", "http/1.1"] per shadow-tls / mihomo)
+    // 0x0010 ALPN: v3 defaults to ["h2", "http/1.1"]; v2 strips "h2" and defaults
+    // to ["http/1.1"] because v2 does not authenticate server->client ApplicationData
+    // records and an HTTP/2 decoy server may emit an unsolicited SETTINGS preface.
     {
         std::vector<std::string> protos = alpn;
         if (protos.empty()) {
-            protos = {"h2", "http/1.1"};
+            protos = is_v3 ? std::vector<std::string>{"h2", "http/1.1"}
+                           : std::vector<std::string>{"http/1.1"};
+        } else if (!is_v3) {
+            protos.erase(std::remove(protos.begin(), protos.end(), "h2"), protos.end());
         }
         std::vector<uint8_t> list;
         for (const auto& p : protos) {
@@ -1498,10 +1503,22 @@ ssize_t ShadowTlsV2Transport::read_some(uint8_t* buf, size_t cap) {
         return static_cast<ssize_t>(n);
     }
 
-    auto refill_rx = [this]() -> ssize_t {
-        if (closed_.load(std::memory_order_acquire)) return 0;
+    auto read_wire = [this](uint8_t* dst, size_t len) -> ssize_t {
+        for (;;) {
+            if (closed_.load(std::memory_order_acquire)) return 0;
+            ssize_t got = fd_read_some(fd_, dst, len);
+            if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                should_retry_idle_eagain()) {
+                continue;
+            }
+            if (got > 0) note_io_activity();
+            return got;
+        }
+    };
+
+    auto refill_rx = [this, &read_wire]() -> ssize_t {
         rx_wire_.ensure_capacity(kTransportRxBufSize);
-        ssize_t got = fd_read_some(fd_, rx_wire_.data(), kTransportRxBufSize);
+        ssize_t got = read_wire(rx_wire_.data(), kTransportRxBufSize);
         if (got > 0) {
             rx_pos_ = 0;
             rx_len_ = static_cast<size_t>(got);
@@ -1543,7 +1560,7 @@ ssize_t ShadowTlsV2Transport::read_some(uint8_t* buf, size_t cap) {
 
     if (want >= kTransportRxBufSize) {
         if (closed_.load(std::memory_order_acquire)) return -1;
-        ssize_t n = fd_read_some(fd_, buf, want);
+        ssize_t n = read_wire(buf, want);
         if (n <= 0) return -1;
         record_left_ -= static_cast<size_t>(n);
         return n;
@@ -1594,10 +1611,11 @@ void ShadowTlsV2Transport::close() {
 }
 
 void ShadowTlsV2Transport::clear_read_timeout() {
-    set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
+    enter_steady_idle_mode(fd_, kSessionIdleTimeoutMs);
 }
 
 void ShadowTlsV2Transport::set_read_timeout_ms(int timeout_ms) {
+    steady_idle_mode_.store(false, std::memory_order_release);
     set_socket_rcv_timeout(fd_, timeout_ms);
 }
 
@@ -1631,11 +1649,23 @@ ShadowTlsV3Transport::~ShadowTlsV3Transport() {
 ssize_t ShadowTlsV3Transport::read_some(uint8_t* buf, size_t cap) {
     if (cap == 0) return 0;
 
+    auto read_wire = [this](uint8_t* dst, size_t len) -> ssize_t {
+        for (;;) {
+            if (closed_.load(std::memory_order_acquire)) return 0;
+            ssize_t got = fd_read_some(fd_, dst, len);
+            if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                should_retry_idle_eagain()) {
+                continue;
+            }
+            if (got > 0) note_io_activity();
+            return got;
+        }
+    };
+
     size_t rx_refill_size = 16384;
-    auto refill_rx = [this, &rx_refill_size]() -> ssize_t {
-        if (closed_.load(std::memory_order_acquire)) return 0;
+    auto refill_rx = [this, &rx_refill_size, &read_wire]() -> ssize_t {
         rx_buf_.ensure_capacity(rx_refill_size);
-        ssize_t got = fd_read_some(fd_, rx_buf_.data(), rx_refill_size);
+        ssize_t got = read_wire(rx_buf_.data(), rx_refill_size);
         if (got > 0) {
             rx_buf_pos_ = 0;
             rx_buf_len_ = static_cast<size_t>(got);
@@ -1685,8 +1715,9 @@ ssize_t ShadowTlsV3Transport::read_some(uint8_t* buf, size_t cap) {
             while (have < body_len) {
                 size_t rem = body_len - have;
                 if (rem >= kTransportRxBufSize) {
-                    if (!fd_read_exact(fd_, rx_wire_.data() + have, rem)) return -1;
-                    have += rem;
+                    ssize_t got = read_wire(rx_wire_.data() + have, rem);
+                    if (got <= 0) return -1;
+                    have += static_cast<size_t>(got);
                 } else {
                     ssize_t got = refill_rx();
                     if (got <= 0) return -1;
@@ -1778,11 +1809,50 @@ void ShadowTlsV3Transport::close() {
 }
 
 void ShadowTlsV3Transport::clear_read_timeout() {
-    set_session_idle_timeouts(fd_, kSessionIdleTimeoutMs);
+    enter_steady_idle_mode(fd_, kSessionIdleTimeoutMs);
 }
 
 void ShadowTlsV3Transport::set_read_timeout_ms(int timeout_ms) {
+    steady_idle_mode_.store(false, std::memory_order_release);
     set_socket_rcv_timeout(fd_, timeout_ms);
+}
+
+// -------------------------------------------------- ShadowTlsReplayCache ----
+
+ShadowTlsReplayCache::ShadowTlsReplayCache(size_t max_entries, int64_t window_ms)
+    : max_entries_(std::max<size_t>(1, max_entries)),
+      window_ms_(std::max<int64_t>(1, window_ms)) {}
+
+int64_t ShadowTlsReplayCache::default_now_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool ShadowTlsReplayCache::check_and_insert_client_hello(const std::vector<uint8_t>& record,
+                                                         int64_t now_ms) {
+    if (record.size() < 5 + kShadowV3SidEnd || record[0] != kTlsHandshake) return false;
+    const uint8_t* hello = record.data() + 5;
+    if (hello[0] != 0x01 || hello[kShadowV3SidOffset - 1] != 32) return false;
+
+    // Hash contiguous `client_random[32] | session_id_len(0x20) | session_id[32]`.
+    const auto digest = sha256_bytes(hello + 6, 32 + 1 + 32);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    while (!order_.empty() && (now_ms - order_.front().seen_ms) >= window_ms_) {
+        seen_.erase(order_.front().digest);
+        order_.pop_front();
+    }
+    if (seen_.find(digest) != nullptr) {
+        return false;
+    }
+    while (order_.size() >= max_entries_) {
+        seen_.erase(order_.front().digest);
+        order_.pop_front();
+    }
+    seen_.insert_or_assign(digest, now_ms);
+    order_.push_back(Entry{digest, now_ms});
+    return true;
 }
 
 // -------------------------------------------------- Server Accept & Fallback -
@@ -1791,7 +1861,8 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                                                      const ShadowTlsServerConfig& config,
                                                      const std::vector<std::string>& passwords,
                                                      const DnsResolver* dns,
-                                                     const HasPasswordPrefixFn& has_user_prefix) {
+                                                     const HasPasswordPrefixFn& has_user_prefix,
+                                                     ShadowTlsReplayCache* replay_cache) {
     if (client_fd < 0) return nullptr;
     set_tcp_defaults(client_fd);
     set_socket_timeouts(client_fd, kHandshakeTimeoutMs);
@@ -2014,7 +2085,7 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
 
             void push_tag(const std::array<uint8_t, 8>& t) {
                 if (!recent_tags.empty() && recent_tags.back() == t) return;
-                if (recent_tags.size() >= 16) recent_tags.pop_front();
+                if (recent_tags.size() >= 64) recent_tags.pop_front();
                 recent_tags.push_back(t);
             }
 
@@ -2054,16 +2125,19 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                         }
                     }
                 }
-                push_tag(digest.tag8());
             }
         };
 
         std::mutex hash_mutex;
+        std::mutex client_tx_mutex;
         std::vector<PwHashState> states;
         states.reserve(passwords.size());
         for (const auto& pw : passwords) {
             if (!pw.empty()) states.emplace_back(pw);
         }
+        std::vector<uint8_t> first_srv_rec;
+        bool first_srv_done = false;
+        bool server_is_tls13 = false;
 
         std::atomic<bool> stop_down{false};
         std::atomic<bool> authenticated{false};
@@ -2083,12 +2157,37 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                 ssize_t n = fd_read_some(target_fd, buf, sizeof buf);
                 if (n <= 0) break;
 
-                std::lock_guard<std::mutex> lock(hash_mutex);
+                {
+                    std::lock_guard<std::mutex> hlock(hash_mutex);
+                    if (!first_srv_done) {
+                        const size_t cap_need =
+                            (first_srv_rec.size() >= 5)
+                                ? (5 + ((size_t(first_srv_rec[3]) << 8) | first_srv_rec[4]))
+                                : 16389;
+                        if (first_srv_rec.size() < cap_need) {
+                            const size_t take =
+                                std::min(static_cast<size_t>(n), cap_need - first_srv_rec.size());
+                            first_srv_rec.insert(first_srv_rec.end(), buf, buf + take);
+                        }
+                        if (first_srv_rec.size() >= 5) {
+                            const size_t rec_total =
+                                5 + ((size_t(first_srv_rec[3]) << 8) | first_srv_rec[4]);
+                            if (first_srv_rec.size() >= rec_total) {
+                                first_srv_rec.resize(rec_total);
+                                server_is_tls13 = is_tls13_server_hello(first_srv_rec);
+                                std::vector<uint8_t>().swap(first_srv_rec);
+                                first_srv_done = true;
+                            }
+                        }
+                    }
+                    for (auto& st : states) {
+                        st.feed(buf, static_cast<size_t>(n));
+                    }
+                }
+
+                std::lock_guard<std::mutex> tlock(client_tx_mutex);
                 if (stop_down.load(std::memory_order_acquire)) break;
                 if (!fd_write_all(client_fd, buf, static_cast<size_t>(n))) break;
-                for (auto& st : states) {
-                    st.feed(buf, static_cast<size_t>(n));
-                }
             }
         });
         if (!down.joinable()) {
@@ -2097,9 +2196,18 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
         }
 
         std::vector<uint8_t> first_anytls;
+        std::vector<uint8_t> deferred_to_target;
         std::vector<uint8_t> fallback_pending;
         bool client_half_closed = false;
         int app_records = 0;
+
+        auto flush_deferred = [&]() -> bool {
+            if (deferred_to_target.empty()) return true;
+            const bool ok =
+                fd_write_all(target_fd, deferred_to_target.data(), deferred_to_target.size());
+            deferred_to_target.clear();
+            return ok;
+        };
 
         for (;;) {
             uint8_t rhdr[5]{};
@@ -2134,31 +2242,61 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
                 break;
             }
 
+            bool is_tls13 = false;
             if (frame[0] == kTlsApplicationData) {
-                if (frame.size() >= 5 + 8) {
-                    const uint8_t* proof = frame.data() + 5;
-                    std::lock_guard<std::mutex> lock(hash_mutex);
-                    bool matched = false;
-                    for (const auto& st : states) {
-                        for (auto it = st.recent_tags.rbegin(); it != st.recent_tags.rend(); ++it) {
-                            if (CRYPTO_memcmp(it->data(), proof, 8) == 0) {
-                                matched = true;
-                                break;
+                bool matched = false;
+                {
+                    std::lock_guard<std::mutex> hlock(hash_mutex);
+                    is_tls13 = server_is_tls13;
+                    if (frame.size() >= 5 + 8) {
+                        const uint8_t* proof = frame.data() + 5;
+                        for (const auto& st : states) {
+                            for (auto it = st.recent_tags.rbegin(); it != st.recent_tags.rend();
+                                 ++it) {
+                                if (CRYPTO_memcmp(it->data(), proof, 8) == 0) {
+                                    matched = true;
+                                    break;
+                                }
                             }
+                            if (matched) break;
                         }
-                        if (matched) break;
-                    }
-                    if (matched) {
-                        authenticated.store(true, std::memory_order_release);
-                        stop_down.store(true, std::memory_order_release);
-                        first_anytls.assign(frame.begin() + 5 + 8, frame.end());
-                        break;
                     }
                 }
+                if (matched) {
+                    {
+                        std::lock_guard<std::mutex> tlock(client_tx_mutex);
+                        stop_down.store(true, std::memory_order_release);
+                    }
+                    authenticated.store(true, std::memory_order_release);
+                    first_anytls.assign(frame.begin() + 5 + 8, frame.end());
+                    break;
+                }
                 ++app_records;
+
+                // Hold TLS 1.3 ClientFinished briefly before forwarding to `target_fd`
+                // so the decoy server cannot emit NewSessionTicket or an HTTP/2 SETTINGS
+                // preface onto `client_fd` ahead of an authenticated client's v2 proof.
+                if (is_tls13 && app_records == 1) {
+                    deferred_to_target.insert(deferred_to_target.end(), frame.begin(), frame.end());
+                    auto now = std::chrono::steady_clock::now();
+                    if (now < deadline) {
+                        auto rem_ms =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                                .count();
+                        int peek_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 250));
+                        pollfd pfd{client_fd, POLLIN, 0};
+                        int prc = 0;
+                        do {
+                            prc = ::poll(&pfd, 1, peek_ms);
+                        } while (prc < 0 && errno == EINTR);
+                        if (prc > 0) continue;
+                    }
+                    if (!flush_deferred()) break;
+                    continue;
+                }
             }
 
-            if (!fd_write_all(target_fd, frame.data(), frame.size())) {
+            if (!flush_deferred() || !fd_write_all(target_fd, frame.data(), frame.size())) {
                 break;
             }
             if (app_records > 2) {
@@ -2173,7 +2311,14 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
             return std::make_shared<ShadowTlsV2Transport>(client_fd, std::move(first_anytls));
         }
 
+        if (!fallback_pending.empty()) {
+            deferred_to_target.insert(deferred_to_target.end(), fallback_pending.begin(),
+                                      fallback_pending.end());
+            fallback_pending.clear();
+        }
+
         if (client_half_closed) {
+            (void)flush_deferred();
             ::shutdown(target_fd, SHUT_WR);
             down.join();
             ::shutdown(client_fd, SHUT_WR);
@@ -2181,18 +2326,25 @@ std::shared_ptr<TransportIo> accept_shadowtls_server(int client_fd,
             return nullptr;
         }
 
-        stop_down.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> tlock(client_tx_mutex);
+            stop_down.store(true, std::memory_order_release);
+        }
         down.join();
-        run_fallback_relay(client_fd, target_fd, fallback_pending.data(),
-                           fallback_pending.size());
+        run_fallback_relay(client_fd, target_fd, deferred_to_target.data(),
+                           deferred_to_target.size());
         close_both(client_fd, target_fd);
         return nullptr;
     }
 
     // ----------------------------- ShadowTLS v3 -----------------------------
     if (config.version == 3) {
+        static ShadowTlsReplayCache default_replay_cache;
+        ShadowTlsReplayCache& active_replay_cache =
+            replay_cache ? *replay_cache : default_replay_cache;
         auto matched_pw = find_shadowtls_v3_password(initial, passwords);
-        if (!matched_pw.has_value()) {
+        if (!matched_pw.has_value() ||
+            !active_replay_cache.check_and_insert_client_hello(initial)) {
             run_fallback_relay(client_fd, target_fd, initial.data(), initial.size());
             close_both(client_fd, target_fd);
             return nullptr;

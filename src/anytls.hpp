@@ -67,7 +67,9 @@ LandFn make_anytls_landing(AnyTlsLandingConfig config);
 namespace anytls_internal {
 class TransportIo;
 class AnyTlsRelayReactor;
+class ShadowTlsReplayCache;
 struct AccountMap;
+struct InboundWorkerState;
 struct PaddingScheme;
 }  // namespace anytls_internal
 
@@ -109,6 +111,7 @@ private:
                       const std::array<uint8_t, 32>& user_hash, uint64_t verified_epoch);
     template <typename Fn>
     bool start_worker(int fd, Fn&& task);
+    void worker_loop(uint64_t worker_id);
     void untrack_connection(int fd);
 
     std::string tag_;
@@ -117,6 +120,7 @@ private:
     SSL_CTX* ctx_{nullptr};
     std::optional<ShadowTlsServerConfig> shadow_config_;
     std::vector<std::string> shadow_passwords_;
+    std::unique_ptr<anytls_internal::ShadowTlsReplayCache> shadow_replay_cache_;
     int listen_fd_{-1};
     StopPipe stop_pipe_;
     std::shared_ptr<anytls_internal::AnyTlsRelayReactor> reactor_;
@@ -128,6 +132,7 @@ private:
     std::set<int> active_fds_;
     std::condition_variable conn_cv_;
     size_t active_workers_{0};
+    std::unique_ptr<anytls_internal::InboundWorkerState> workers_;
 
     std::mutex accounts_mutex_;
     std::atomic<uint64_t> accounts_epoch_{1};

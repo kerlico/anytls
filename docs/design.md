@@ -88,9 +88,9 @@ stateDiagram-v2
     Session --> [*] : carrier closes
 ```
 
-A listener that cannot start its accept thread releases its socket, stop pipe and TLS or ShadowTLS state before reporting failure. The same node can retry. The inbound publishes a worker count only after the launch succeeds, under the mutex that workers take to retire. A failed connection launch closes the accepted socket. A failed substream launch retires only that TCP stream or UoT target, leaving sibling streams usable. A failed UoT target can be recreated on the next datagram.
+A listener that cannot start its accept thread releases its socket, stop pipe and TLS or ShadowTLS state before reporting failure. The same node can retry. Connection and non-adopted substream tasks run on a bounded joinable `CompactThread` pool (`256` concurrent carrier connections and `512` concurrent substream dial/relay tasks, keeping up to `32` idle workers warm), and pooled landing reader loops also run on joinable `CompactThread`s. Each server session caps concurrent active streams at `256` (rejecting excess `CmdSyn` streams with `CmdSynAck` + `CmdFin`) and non-connect UoT destination legs at `128`, and treats a duplicate `CmdSyn` for an active stream ID as a protocol error (`CmdAlert` plus immediate session teardown). The inbound publishes a worker count only after the launch succeeds, under the mutex that workers take to retire. A failed connection launch closes the accepted socket. A failed substream launch retires only that TCP stream or UoT target, leaving sibling streams usable. A failed UoT target can be recreated on the next datagram.
 
-On shutdown, the SDK `StopPipe` wakes the accept thread even on platforms where a listening socket rejects `shutdown`. Both descriptors in the poll set stay open until the thread joins. Only then does the inbound interrupt active handshakes and sessions and wait for workers to finish under the connection mutex.
+On shutdown, the SDK `StopPipe` wakes the accept thread even on platforms where a listening socket rejects `shutdown`. Both descriptors in the poll set stay open until the thread joins. Only then does the inbound interrupt active handshakes and sessions, wait for `active_workers_` to reach zero, and join every pooled `CompactThread`.
 
 ## 6. Data plane
 
@@ -114,7 +114,7 @@ Native TCP and UDP targets opened by `Outbound::dial_native` are adopted onto `A
 
 ShadowTLS v3 configures `TransportIo` with `max_psh_data_ = 16,373` so each `7 + 16,373 = 16,380 B` frame plus the 4-byte HMAC-SHA1 tag fits in a single `16,384 B` TLS ApplicationData record without spilling a 13-byte extra record. `ShadowTlsV3Transport::write_locked` batches up to 4 outer records per `sendmsg`, `HmacSha1` uses pre-keyed POD `SHA_CTX` pairs, and `PlainTcpTransport` / `ShadowTlsV{2,3}Transport` use lazy `AlignedRawBuf` RX buffers. Stream, account, and non-connect UoT tables use `FlatHashMap` with MRU caches; `uniform_random_below` uses a `thread_local` ChaCha20 buffer; and `make_anytls_landing` caches its client `SSL_CTX`.
 
-Landing streams and fallback paths retain blocking `read()`/`write()` queues (TCP rings grow 4 KiB → 4 MiB). Per-stream overflow retires only the offending stream.
+Landing streams and fallback paths retain blocking `read()`/`write()` queues (TCP rings grow 4 KiB → 4 MiB). `AnyTlsTcpStream::close_write()` emits `CmdFin` and closes only the outgoing write half while preserving incoming `read()` until peer `CmdFin` or `abort()`. Once carrier authentication finishes, TLS 1.2/1.3 and ShadowTLS v1/v2/v3 transports all enter `steady_idle_mode_` so `30 s` `SO_RCVTIMEO` slices retry across active pure-downlink or pure-uplink transfers up to the `300 s` bidirectional idle limit. Per-stream overflow retires only the offending stream.
 
 ## 7. Configuration
 
@@ -148,6 +148,9 @@ Landing `settings`:
 ## 8. Security notes
 
 - Auth failures in plain TLS mode close the carrier; in ShadowTLS mode the client is relayed to the handshake server, indistinguishable from an ordinary TLS client.
+- ShadowTLS v3 server nodes check authenticated `ClientHello` `(client_random, session_id)` digests against a bounded sliding-window `ShadowTlsReplayCache` (`16,384` entries, `1 h` window); replayed `ClientHello`s fall back transparently to the handshake server without emitting v3 tags.
+- ShadowTLS v2 clients strip `"h2"` from `ClientHello` ALPN (defaulting to `"http/1.1"`), and ShadowTLS v2 servers briefly hold TLS 1.3 `ClientFinished` until checking the client's next record for the 8-byte transcript HMAC proof so an HTTP/2 decoy server never injects unsolicited `NewSessionTicket` or `SETTINGS` records into an authenticated v2 stream.
+- `CmdUpdatePaddingScheme` payloads are bounded to `4 KiB`, `64` lines, `stop <= 64`, `16` intervals per packet (`128` total), `256 KiB` per padded packet, and `1 MiB` cumulative padding per scheme; malformed or oversized updates terminate the client session.
 - `shadowtls.password`(s) and user passwords never appear in logs, the API or error messages.
 - The inbound only authenticates and hands off; it never dials (the handshake-server relay in ShadowTLS mode is byte forwarding of the outer carrier, not an outbound dial).
 
@@ -155,7 +158,7 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback; 5. listener teardown with incomplete handshakes and injected launch failures for listeners, connections, TCP streams and UoT targets; 6. split/coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close; 7. reactor contract tests (pending FIN + sibling, 8x TCP+UDP stop with immediate FD equality, blocked-carrier stop); 8. TLS 1.2/1.3 control peer tests (`NewSessionTicket`, unrequested/requested `KeyUpdate`, 997-byte reads, clean `close_notify`, fatal alert) |
+| `anytls` | 1. baseline official wire client (TLS + sha256 auth + frames); 2. split auth, `cmdWaste`, hearts, v2 negotiation, concurrent streams, UoT v1/v2, IPv6; 3. inbound ↔ landing over TLS (TCP, UoT v2 UDP, CA verify, large transfers, wrong password, node → outbound landing → node); 4. ShadowTLS v1/v2/v3 authenticated relay plus transparent fallback; 5. listener teardown with incomplete handshakes and injected launch failures for listeners, connections, TCP streams and UoT targets; 6. split/coalesced frames, maximum-length and truncated payloads, bounded batches, sibling progress and queued data across a native half-close; 7. reactor contract tests (pending FIN + sibling, 8x TCP+UDP stop with immediate FD equality, blocked-carrier stop); 8. TLS 1.2/1.3 control peer tests (`NewSessionTicket`, unrequested/requested `KeyUpdate`, 997-byte reads, clean `close_notify`, fatal alert); 9. hardening regressions (duplicate `CmdSyn` protocol-error teardown, `256`-stream cap, oversized/amplified `CmdUpdatePaddingScheme` rejection, server-first `close_write()` preserving uplink `read()` + `abort()`, ShadowTLS v2/v3 steady-state downlink continuity, ShadowTLS v3 `ClientHello` replay cache, ShadowTLS v2 `h2` ALPN handling) |
 
 ## 10. Performance
 
