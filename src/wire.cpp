@@ -476,6 +476,7 @@ std::map<std::string, std::string> parse_string_map(const uint8_t* data, size_t 
         size_t nl = text.find('\n', pos);
         std::string_view line =
             (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         size_t eq = line.find('=');
         if (eq != std::string_view::npos) {
             out[std::string(line.substr(0, eq))] = std::string(line.substr(eq + 1));
@@ -1650,8 +1651,9 @@ ssize_t TlsTransport::read_some_tls13(uint8_t* buf, size_t cap) {
             const uint8_t outer_type = rec[0];
             const size_t body_len = (size_t(rec[3]) << 8) | size_t(rec[4]);
             if (outer_type == 20 && rec[1] == 0x03 && rec[2] == 0x03 && body_len == 1) {
+                if (!hs_buf_.empty()) return -1;
                 if (avail < 6) break;
-                if (rec[5] != 0x01) return -1;
+                if (rec[5] != 0x01 || ++consec_empty_or_ctrl_ > 32) return -1;
                 rx_wire_pos_ += 6;
                 continue;
             }
@@ -1669,10 +1671,17 @@ ssize_t TlsTransport::read_some_tls13(uint8_t* buf, size_t cap) {
             }
             rx_wire_pos_ += rec_len;
 
+            if (inner_ct != 22 && !hs_buf_.empty()) {
+                return -1;
+            }
             if (inner_ct == 23) {  // ApplicationData
-                if (plain_len == 0) continue;
+                if (plain_len == 0) {
+                    if (++consec_empty_or_ctrl_ > 32) return -1;
+                    continue;
+                }
                 consec_warnings_ = 0;
                 consec_key_updates_ = 0;
+                consec_empty_or_ctrl_ = 0;
                 const size_t n = std::min(cap, plain_len);
                 std::memcpy(buf, rec + 5, n);
                 if (n < plain_len) {
@@ -1681,6 +1690,7 @@ ssize_t TlsTransport::read_some_tls13(uint8_t* buf, size_t cap) {
                 }
                 return static_cast<ssize_t>(n);
             }
+            if (++consec_empty_or_ctrl_ > 32) return -1;
             if (inner_ct == 21) {  // Alert
                 ssize_t res = 0;
                 if (handle_tls13_alert(rec + 5, plain_len, res)) return res;

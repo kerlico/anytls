@@ -361,6 +361,7 @@ private:
     std::vector<uint8_t> hs_buf_;
     uint32_t consec_warnings_{0};
     uint32_t consec_key_updates_{0};
+    uint32_t consec_empty_or_ctrl_{0};
 };
 
 }  // namespace kerlico::anytls_internal

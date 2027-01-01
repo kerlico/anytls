@@ -196,7 +196,7 @@ Landing streams and fallback paths retain blocking `read()`/`write()` queues (TC
 
 ## 8. Security notes
 
-- Plain TLS authentication failures close the carrier. ShadowTLS can transparently forward ordinary TLS clients to the handshake server. Version 1 checks the AnyTLS authentication prefix before switching. After the switch, v1 carries AnyTLS bytes directly over TCP.
+- Plain TLS authentication failures close the carrier. ShadowTLS can transparently forward ordinary TLS clients to the handshake server. Version 1 checks the full 32-byte AnyTLS authentication digest before switching; shorter or unmatched payloads fall back to the handshake server. After the switch, v1 carries AnyTLS bytes directly over TCP.
 - ShadowTLS v3 checks authenticated `ClientHello` digests of `(client_random, session_id)` against `ShadowTlsReplayCache` (`16,384` entries, sliding `1 h` window). Replays fall back without v3 tags.
 - ShadowTLS v2 clients remove `"h2"` from `ClientHello` ALPN and default to `"http/1.1"`. The server briefly holds TLS 1.3 `ClientFinished` while checking the next record for the 8-byte transcript HMAC proof. This keeps unsolicited `NewSessionTicket` and `SETTINGS` records from the HTTP/2 handshake server out of authenticated v2 streams.
 - `CmdUpdatePaddingScheme` permits at most `4 KiB` of text, `64` lines, `stop <= 64`, `16` intervals per packet (`128` total), `256 KiB` per padded packet and `1 MiB` of cumulative padding. Malformed or oversized updates terminate the client session.
@@ -226,7 +226,7 @@ The [benchmark plan](plans/2026-12-26-data-plane-optimization.md) identifies the
 |---|---|---|---|
 | **W1a** (TLS 1.3 TCP Down, 8 streams, 1 Gbps) | `1.68 / 1.85 ns/B`, `2.47 / 2.67 MiB`, `19` threads | `1.11 / 0.81 ns/B`, `1.56 / 1.53 MiB`, `4` threads (`r2` PASS) | About half the CPU time per byte, `-40%` footprint |
 | **W1b** (TLS 1.3 TCP Up, 8 streams, 1 Gbps) | `2.02 / 1.50 ns/B`, `208 / 200 calls/MiB`, `3.95 / 4.06 MiB`, `19` threads | `0.79 / 0.91 ns/B`, `149 / 142 calls/MiB`, `1.47 / 1.47 MiB`, `4` threads (`r4` PASS) | About half the CPU time per byte, `-63%` footprint |
-| **W2** (ShadowTLS v3 Down, 4 streams, 1 Gbps) | `2.08 / 1.94 ns/B`, `238 / 238 calls/MiB`, `1.70 / 1.57 MiB`, `11` threads | `0.93 / 0.98 ns/B`, `72.9 / 73.2 calls/MiB`, `1.12 / 1.12 MiB`, `4` threads (`r4` vs `r2`, `r3` vs `base` PASS) | 3.3× fewer syscalls, About half the CPU time per byte, `-32%` footprint |
+| **W2** (ShadowTLS v3 Down, 4 streams, 1 Gbps) | `2.08 / 1.94 ns/B`, `238 / 238 calls/MiB`, `1.70 / 1.57 MiB`, `11` threads | `0.93 / 0.98 ns/B`, `72.9 / 73.2 calls/MiB`, `1.12 / 1.12 MiB`, `4` threads (`r4` vs `r2`, `r3` vs `base` PASS) | 3.3× fewer syscalls, about half the CPU time per byte, `-32%` footprint |
 | **W3** (UoT v2 UDP Echo, 4 legs, 500 Mbps) | `12.14 / 12.11 ns/B`, `5,055 / 5,051 calls/MiB`, `1.76 / 1.87 MiB`, `11` threads | `4.40 / 4.59 ns/B`, `2,880–2,920 calls/MiB`, `1.53 / 1.65 MiB`, `4` threads (`r2` vs `base` PASS, `r4` cut user CPU `-15..-20%`) | 2.7× lower CPU time per byte, `-43%` syscalls, `4.8×` fewer context switches |
 
 See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for shared techniques and benchmarking guidance.

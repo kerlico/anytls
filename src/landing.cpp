@@ -473,6 +473,7 @@ public:
                                        size_t(stream_->rx_ring.byte_at(1));
                     if (stream_->rx_ring.size() >= 2 + dgram_len) {
                         stream_->rx_ring.consume(2);
+                        if (dgram_len == 0) continue;
                         size_t copied = std::min(capacity, dgram_len);
                         if (copied > 0) {
                             stream_->rx_ring.pop(buffer, copied);
@@ -522,7 +523,7 @@ public:
         if (session_->dead.load(std::memory_order_acquire)) return 0;
 
         if (stream_->is_udp) {
-            if (length > 0xFFFF) return 0;
+            if (length == 0 || length > 0xFFFF) return 0;
             std::lock_guard<std::mutex> lock(session_->tx_mutex);
             const size_t total = 2 + length;
             if (session_->udp_tx_buf.size() < total) {
@@ -663,13 +664,13 @@ OpenResult open_on_session(const std::shared_ptr<PooledClientSession>& session, 
     {
         // Register before sending so the reader can route an immediate reply.
         std::lock_guard<std::mutex> tx_lock(session->tx_mutex);
-        sid = session->next_stream_id++;
-        if (sid == 0) {
+        if (session->dead.load(std::memory_order_acquire) || session->next_stream_id == 0) {
             session->dead.store(true, std::memory_order_release);
             session->active_streams.fetch_sub(1, std::memory_order_acq_rel);
             pool->remove_session(session);
             return OpenResult::RetryFresh;
         }
+        sid = session->next_stream_id++;
         stream->stream_id = sid;
         {
             std::lock_guard<std::mutex> slock(session->streams_mutex);

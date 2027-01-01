@@ -196,7 +196,7 @@ ShadowTLS v3 在 `TransportIo` 中设置 `max_psh_data_ = 16,373`，使每个 `7
 
 ## 8. 安全说明
 
-- 普通 TLS 模式认证失败时关闭连接。ShadowTLS 可将普通 TLS 客户端透明转发至握手服务器。v1 在切换前检查 AnyTLS 认证前缀，切换后直接通过 TCP 传输 AnyTLS 字节。
+- 普通 TLS 模式认证失败时关闭连接。ShadowTLS 可将普通 TLS 客户端透明转发至握手服务器。v1 在切换前检查完整的 32 字节 AnyTLS 认证摘要，不足 32 字节或不匹配时回退至握手服务器，切换后直接通过 TCP 传输 AnyTLS 字节。
 - ShadowTLS v3 使用 `ShadowTlsReplayCache`（`16,384` 条记录、`1 h` 滑动窗口）检查已认证 `ClientHello` 的 `(client_random, session_id)` 摘要。遇到重放时回退，不发送 v3 标签。
 - ShadowTLS v2 客户端从 `ClientHello` 的 ALPN 列表中移除 `"h2"`，默认使用 `"http/1.1"`。服务端短暂保留 TLS 1.3 的 `ClientFinished`，检查下一条记录是否带有 8 字节握手记录 HMAC 证明，避免 HTTP/2 握手服务器主动发出的 `NewSessionTicket` 和 `SETTINGS` 进入已认证的 v2 流。
 - `CmdUpdatePaddingScheme` 上限为 `4 KiB` 文本、`64` 行、`stop <= 64`，每包最多 `16` 个区间（总计 `128` 个），每个填充后的包最多 `256 KiB`，每套方案累计填充最多 `1 MiB`。格式错误或超限的更新会终止客户端会话。

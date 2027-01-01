@@ -402,7 +402,9 @@ public:
             transport_->send_frame(CmdSynAck, stream_id_,
                                    reinterpret_cast<const uint8_t*>(kErrMsg),
                                    sizeof(kErrMsg) - 1);
-            if (close_locally()) {
+            const bool send_fin = close_locally();
+            erase_stream_if_same(table_, entry_, stream_id_);
+            if (send_fin) {
                 transport_->send_frame(CmdFin, stream_id_, nullptr, 0);
             }
         }
@@ -538,7 +540,7 @@ public:
             if (local_closed_ || target_fd_ < 0) return R::kRetire;
             fd = target_fd_;
 
-            if ((events & R::kEvWrite) && !uplink_spill_.empty()) {
+            if ((events & (R::kEvWrite | R::kEvErr)) && !uplink_spill_.empty()) {
                 struct iovec iov[2];
                 while (!uplink_spill_.empty()) {
                     const int niov = uplink_spill_.readable_iov(iov);
@@ -1118,6 +1120,52 @@ void check_tcp_adoption_states(void (*verify)(InboundStream&, bool)) {
     fallback->close_from_peer();
     verify(*fallback, false);
 }
+
+void check_tcp_half_closed_spill_err_retires() {
+    class NullTransport final : public TransportIo {
+    public:
+        ssize_t read_some(uint8_t*, size_t) override { return 0; }
+        void close() override {}
+        void clear_read_timeout() override {}
+        void set_read_timeout_ms(int) override {}
+
+    protected:
+        bool write_locked(const uint8_t*, size_t) override { return true; }
+    };
+
+    int sv[2]{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) std::abort();
+    int tiny = 4096;
+    (void)::setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &tiny, sizeof tiny);
+    (void)::setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &tiny, sizeof tiny);
+
+    auto reactor = AnyTlsRelayReactor::acquire();
+    auto transport = std::make_shared<NullTransport>();
+    auto table = std::make_shared<AnyTlsSessionTable>();
+    auto entry = std::make_shared<ServerStreamEntry>();
+    table->try_insert_locked(11, entry);
+
+    auto stream = std::make_shared<AnyTlsTcpStream>(11, transport, reactor, table, entry);
+    std::vector<uint8_t> flood(512 * 1024, 0x5A);
+    if (!stream->try_adopt_native_tcp_fd(sv[0], {}, 300, flood.data(), flood.size())) {
+        std::abort();
+    }
+
+    // Peer half-closes its write end first so downlink reaches EOF while uplink_spill_ remains.
+    (void)::shutdown(sv[1], SHUT_WR);
+    AlignedRawBuf scratch;
+    AnyTlsRelayReactor::CorkList dirty;
+    const int64_t now = AnyTlsRelayReactor::now_sec();
+    const int after_eof = stream->on_event(AnyTlsRelayReactor::kEvRead, -1, now, scratch, dirty);
+    if (after_eof != AnyTlsRelayReactor::kEvWrite) std::abort();
+
+    // Peer now closes completely; Linux epoll delivers EPOLLERR|EPOLLHUP (kEvErr without kEvWrite).
+    ::close(sv[1]);
+    const int after_err = stream->on_event(AnyTlsRelayReactor::kEvErr, -1, now, scratch, dirty);
+    if (after_err != AnyTlsRelayReactor::kRetire) std::abort();
+
+    reactor->close_owner_sync(table.get());
+}
 }  // namespace anytls_internal
 #endif
 
@@ -1486,15 +1534,11 @@ void AnyTlsInbound::handle_tls_connection(int fd) {
 void AnyTlsInbound::handle_shadowtls_connection(int fd) {
     auto dns = outbound_.dns();
     auto has_prefix = [this](const uint8_t* prefix, size_t len) -> bool {
-        if (len > 32) return false;
+        if (!prefix || len != 32) return false;
+        std::array<uint8_t, 32> digest{};
+        std::memcpy(digest.data(), prefix, 32);
         std::lock_guard<std::mutex> lock(accounts_mutex_);
-        if (!accounts_) return false;
-        bool matched = false;
-        accounts_->map.for_each([&](const std::array<uint8_t, 32>& digest,
-                                    const std::shared_ptr<const std::string>&) {
-            if (!matched && std::memcmp(digest.data(), prefix, len) == 0) matched = true;
-        });
-        return matched;
+        return accounts_ && accounts_->map.find(digest) != nullptr;
     };
 
     auto transport = accept_shadowtls_server(fd, *shadow_config_, shadow_passwords_, dns.get(),

@@ -1,4 +1,5 @@
 #include "anytls.hpp"
+#include "kerlico/module/module.hpp"
 #include "relay_reactor.hpp"
 #include "shadowtls.hpp"
 #include "wire.hpp"
@@ -36,8 +37,13 @@
 #include <dirent.h>
 #endif
 
+namespace kerlico::modules {
+const ProtocolModule& anytls();
+}
+
 namespace kerlico::anytls_internal {
 void check_tcp_adoption_states(void (*verify)(InboundStream&, bool));
+void check_tcp_half_closed_spill_err_retires();
 }
 
 using namespace kerlico;
@@ -364,7 +370,6 @@ bool read_frame(SSL* ssl, Frame& frame, std::vector<uint8_t>& data) {
     return true;
 }
 
-// Preserved baseline TestClient.
 class TestClient {
 public:
     explicit TestClient(uint16_t port) {
@@ -1111,8 +1116,9 @@ void test_coalesced_frames_and_ring_backpressure(uint16_t tls_port, uint16_t ech
     }
 }
 
-void test_p0_p1_regressions(uint16_t tls_port, uint16_t echo_port, const std::string& cert_pem,
-                            const std::string& key_pem) {
+void test_protocol_and_shadowtls_regressions(uint16_t tls_port, uint16_t echo_port,
+                                             const std::string& cert_pem,
+                                             const std::string& key_pem) {
     // 1. PaddingScheme > 65535 parsing and CmdWaste splitting in emit_padded_packet.
     {
         const std::string big_scheme = "stop=3\n0=30-30\n1=70000-70000\n2=80000-80000";
@@ -1221,7 +1227,7 @@ void test_p0_p1_regressions(uint16_t tls_port, uint16_t echo_port, const std::st
         assert(land(Destination{"127.0.0.1", closed_port, Transport::Tcp}) == nullptr);
     }
 
-    // 3. P0-8 Mux head-of-line isolation: one stalled substream exceeding 4 MiB cap
+    // 3. Mux head-of-line isolation: one stalled substream exceeding 4 MiB cap
     //    is reset with CmdFin while sibling substreams and CmdHeartRequest keep flowing.
     {
         // Stalled TCP sink: accepts connection and deliberately never reads until closed.
@@ -2426,8 +2432,7 @@ int main() {
     test_pooled_tail_and_sibling(tls_port, echo_port);
     test_coalesced_frames_and_ring_backpressure(tls_port, echo_port);
 
-    // P0 + P1 regression tests (HOL isolation, deferred CmdSynAck, pooling, >65535 padding, ShadowTLS HRR/downgrade/rec_len).
-    test_p0_p1_regressions(tls_port, echo_port, cert, key);
+    test_protocol_and_shadowtls_regressions(tls_port, echo_port, cert, key);
 
     // Regression: TCP half-close (close_write / CmdFin) through a non-adopted
     // landing must still deliver the entire downlink response.
@@ -2507,7 +2512,7 @@ int main() {
     //      ClientHello replay cache, and ShadowTLS v2 h2 ALPN handling.
     // =========================================================================
 
-    // 1a. Duplicate CmdSyn on a non-adopted blocking stream tears down cleanly without deadlock.
+    // 1. Duplicate CmdSyn on a non-adopted blocking stream tears down cleanly without deadlock.
     {
         const int fds_before = contract_tests::count_open_fds();
         std::mutex bmu;
@@ -2588,8 +2593,8 @@ int main() {
         assert(contract_tests::count_open_fds() == fds_before);
     }
 
-    // 1c. Per-session CmdSyn concurrency cap (256 active streams): stream 257 is rejected
-    //     with error CmdSynAck + CmdFin while active sibling streams remain usable.
+    // 2. Per-session CmdSyn concurrency cap (256 active streams): stream 257 is rejected
+    //    with error CmdSynAck + CmdFin while active sibling streams remain usable.
     {
         TestClient cli(tls_port);
         contract_tests::authenticate_peer(cli);
@@ -2663,7 +2668,7 @@ int main() {
         }
     }
 
-    // 2a & 2b. Oversized and memory-amplified CmdUpdatePaddingScheme rejection.
+    // 3. Oversized and memory-amplified CmdUpdatePaddingScheme rejection.
     {
         using namespace anytls_internal;
         PaddingSchemeCell cell;
@@ -2764,7 +2769,7 @@ int main() {
         mal_srv.join();
     }
 
-    // 3a & 3b. Server-first close_write() preserves uplink read(), while abort() wakes read().
+    // 4. Server-first close_write() preserves uplink read(), while abort() wakes read().
     {
         const std::string kGreeting = "SERVER-DOWNLINK-GREETING-BEFORE-FIN";
         const std::string kLateUplink = "CLIENT-UPLINK-AFTER-SERVER-HALF-CLOSE";
@@ -2881,8 +2886,8 @@ int main() {
         ::alarm(0);
     }
 
-    // 4a. ShadowTLS v2 and v3 steady-state pure-downlink continuity across multiple
-    //     SO_RCVTIMEO slices without client uplink bytes, followed by true idle expiry.
+    // 5. ShadowTLS v2 and v3 steady-state pure-downlink continuity across multiple
+    //    SO_RCVTIMEO slices without client uplink bytes, followed by true idle expiry.
     for (int ver : {2, 3}) {
         using namespace anytls_internal;
         int sv[2]{-1, -1};
@@ -3320,6 +3325,535 @@ int main() {
         ::shutdown(h2_lfd, SHUT_RDWR);
         ::close(h2_lfd);
         h2_srv.join();
+    }
+
+    // Reactor error event after downlink EOF with non-empty uplink_spill_ retires immediately
+    // (regression for Linux epoll EPOLLERR|EPOLLHUP without EPOLLOUT).
+    anytls_internal::check_tcp_half_closed_spill_err_retires();
+
+    // CRLF (\r\n) line endings in parse_string_map, PaddingScheme::parse, and CmdSettings.
+    {
+        using namespace anytls_internal;
+        const std::string crlf_scheme = "stop=3\r\n0=24-24\r\n1=100-120\r\n2=200-200\r\n";
+        auto parsed = PaddingScheme::parse(
+            reinterpret_cast<const uint8_t*>(crlf_scheme.data()), crlf_scheme.size());
+        assert(parsed.has_value());
+        assert(parsed->stop == 3);
+        assert(parsed->record_sizes(0) == std::vector<int64_t>{24});
+        assert(parsed->record_sizes(2) == std::vector<int64_t>{200});
+
+        TestClient cli(tls_port);
+        assert(cli.valid());
+        assert(cli.authenticate("secret"));
+        const std::string crlf_settings =
+            "v=2\r\nclient=crlf-peer\r\npadding-md5=" + std::string(kDefaultPaddingMd5) + "\r\n";
+        assert(send_frame(cli.raw_ssl(), kCmdSettings, 0,
+                          reinterpret_cast<const uint8_t*>(crlf_settings.data()),
+                          crlf_settings.size()));
+        contract_tests::require_frame(cli.raw_ssl(), kCmdServerSettings, 0, {'v', '=', '2'});
+
+        // Immediate reuse of a failed stream ID right after error CmdSynAck + CmdFin.
+        const uint16_t closed_port = free_port();
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            assert(send_frame(cli.raw_ssl(), kCmdSyn, 55, nullptr, 0));
+            const uint8_t bad_addr[7] = {0x01, 127, 0, 0, 1,
+                                         uint8_t(closed_port >> 8), uint8_t(closed_port)};
+            assert(send_frame(cli.raw_ssl(), kCmdPsh, 55, bad_addr, sizeof bad_addr));
+            Frame synack_f{}, fin_f{};
+            std::vector<uint8_t> synack_b, fin_b;
+            assert(read_frame(cli.raw_ssl(), synack_f, synack_b));
+            assert(synack_f.command == kCmdSynAck && synack_f.stream_id == 55 && !synack_b.empty());
+            assert(read_frame(cli.raw_ssl(), fin_f, fin_b));
+            assert(fin_f.command == kCmdFin && fin_f.stream_id == 55 && fin_b.empty());
+        }
+        assert(send_frame(cli.raw_ssl(), kCmdSyn, 55, nullptr, 0));
+        const std::string ok_msg = "reused-after-dial-failure";
+        std::vector<uint8_t> ok_req = {0x01, 127, 0, 0, 1,
+                                       uint8_t(echo_port >> 8), uint8_t(echo_port)};
+        ok_req.insert(ok_req.end(), ok_msg.begin(), ok_msg.end());
+        assert(send_frame(cli.raw_ssl(), kCmdPsh, 55, ok_req.data(), ok_req.size()));
+        assert(cli.read_reply(55, ok_msg.size()) ==
+               std::vector<uint8_t>(ok_msg.begin(), ok_msg.end()));
+    }
+
+    // Empty 0-byte UoT v2 datagram received by landing UDP stream is skipped without premature EOF.
+    {
+        using namespace anytls_internal;
+        uint16_t uport = free_port();
+        int ulfd = bind_tcp_listener("127.0.0.1", uport);
+        assert(ulfd >= 0);
+        auto uctx = contract_tests::tls_contract_ctx(TLS1_3_VERSION, true, cert, key);
+
+        std::thread mock_uot_srv([&]() {
+            int cfd = ::accept(ulfd, nullptr, nullptr);
+            ::close(ulfd);
+            if (cfd < 0) return;
+            set_socket_timeouts(cfd, 5000);
+            auto tr = TlsTransport::accept_server(cfd, uctx.get());
+            if (!tr) {
+                ::close(cfd);
+                return;
+            }
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            uint8_t auth_hdr[34]{};
+            assert(tr->read_exact_deadline(auth_hdr, sizeof auth_hdr, dl));
+            uint16_t plen = static_cast<uint16_t>((uint16_t(auth_hdr[32]) << 8) | auth_hdr[33]);
+            std::vector<uint8_t> pad(plen);
+            if (plen > 0) assert(tr->read_exact_deadline(pad.data(), pad.size(), dl));
+
+            FrameReader fr;
+            FrameHeader fh{};
+            const uint8_t* fp = nullptr;
+            uint32_t udp_sid = 0;
+            while (udp_sid == 0 && fr.next(*tr, fh, fp)) {
+                if (fh.command == CmdSettings) {
+                    static constexpr char kSrv[] = "v=2";
+                    assert(tr->send_frame(CmdServerSettings, 0,
+                                          reinterpret_cast<const uint8_t*>(kSrv), 3));
+                } else if (fh.command == CmdSyn) {
+                    udp_sid = fh.stream_id;
+                    assert(tr->send_frame(CmdSynAck, udp_sid, nullptr, 0));
+                }
+            }
+            // Emit a 0-byte UoT v2 datagram followed by a 5-byte "hello" datagram.
+            const uint8_t uot_stream[] = {0x00, 0x00, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'};
+            assert(tr->send_psh_data(udp_sid, uot_stream, sizeof uot_stream));
+            assert(tr->send_frame(CmdFin, udp_sid, nullptr, 0));
+            uint8_t drain[64];
+            (void)tr->read_some(drain, sizeof drain);
+            tr->close();
+        });
+
+        AnyTlsLandingConfig ucfg;
+        ucfg.address = "127.0.0.1";
+        ucfg.port = uport;
+        ucfg.password = "secret";
+        ucfg.server_name = "localhost";
+        ucfg.ca_pem = cert;
+        auto udial = make_anytls_landing(ucfg);
+        auto ustream = udial(Destination{"127.0.0.1", 5353, Transport::Udp});
+        assert(ustream != nullptr);
+        assert(ustream->write(nullptr, 0) == 0);
+        uint8_t out[16]{};
+        size_t got = ustream->read(out, sizeof out);
+        assert(got == 5 && std::memcmp(out, "hello", 5) == 0);
+        assert(ustream->read(out, sizeof out) == 0);
+        ustream.reset();
+        mock_uot_srv.join();
+    }
+
+    // Direct TLS 1.3 record invariants:
+    //   1. RFC 8446 §5.1 rejection of ApplicationData interleaved mid-fragmented Handshake.
+    //   2. Consecutive empty-record flood rejection across TlsTransport, ShadowTlsV2Transport,
+    //      and ShadowTlsV3Transport.
+    {
+        using namespace anytls_internal;
+        // 1. Fragmented NewSessionTicket interrupted by ApplicationData must fail (-1).
+        {
+            uint16_t tport = free_port();
+            int tlfd = bind_tcp_listener("127.0.0.1", tport);
+            assert(tlfd >= 0);
+            int cfd = dial_tcp_host("127.0.0.1", tport, nullptr, 5000);
+            assert(cfd >= 0);
+            int sfd = ::accept(tlfd, nullptr, nullptr);
+            assert(sfd >= 0);
+            ::close(tlfd);
+
+            auto sctx = contract_tests::tls_contract_ctx(TLS1_3_VERSION, true, cert, key);
+            SSL_CTX_set_num_tickets(sctx.get(), 0);
+            std::shared_ptr<TlsTransport> cli_tr;
+            std::thread cli_th([&]() {
+                AnyTlsLandingConfig lcfg;
+                lcfg.address = "127.0.0.1";
+                lcfg.port = tport;
+                lcfg.server_name = "localhost";
+                lcfg.ca_pem = cert;
+                cli_tr = TlsTransport::connect_client(cfd, lcfg);
+            });
+
+            bssl::UniquePtr<SSL> srv_ssl(SSL_new(sctx.get()));
+            assert(srv_ssl && SSL_set_fd(srv_ssl.get(), sfd) == 1);
+            assert(SSL_accept(srv_ssl.get()) == 1);
+            cli_th.join();
+            assert(cli_tr != nullptr);
+            cli_tr->set_read_timeout_ms(3000);
+
+            const SSL_CIPHER* cipher = SSL_get_current_cipher(srv_ssl.get());
+            bssl::Span<const uint8_t> rsec, wsec;
+            assert(bssl::SSL_get_traffic_secrets(srv_ssl.get(), &rsec, &wsec));
+            Tls13Cipher srv_tx;
+            assert(srv_tx.init(SSL_CIPHER_get_protocol_id(cipher), wsec.data(), wsec.size(),
+                               SSL_get_write_sequence(srv_ssl.get())));
+
+            // Send 2-byte prefix of a NewSessionTicket (inner_ct=22), then ApplicationData (23).
+            const uint8_t partial_hs[2] = {0x04, 0x00};
+            uint8_t rec1[64], rec2[64];
+            size_t len1 = srv_tx.seal_record(rec1, 22, partial_hs, sizeof partial_hs);
+            const uint8_t app_byte = 'X';
+            size_t len2 = srv_tx.seal_record(rec2, 23, &app_byte, 1);
+            assert(len1 > 0 && len2 > 0);
+            assert(fd_write_all(sfd, rec1, len1));
+            assert(fd_write_all(sfd, rec2, len2));
+
+            uint8_t out = 0;
+            assert(cli_tr->read_some(&out, 1) < 0);
+            cli_tr->close();
+            srv_ssl.reset();
+            ::close(sfd);
+        }
+
+        // 2a. TlsTransport rejects >32 consecutive empty TLS 1.3 ApplicationData records.
+        {
+            uint16_t tport = free_port();
+            int tlfd = bind_tcp_listener("127.0.0.1", tport);
+            assert(tlfd >= 0);
+            int cfd = dial_tcp_host("127.0.0.1", tport, nullptr, 5000);
+            assert(cfd >= 0);
+            int sfd = ::accept(tlfd, nullptr, nullptr);
+            assert(sfd >= 0);
+            ::close(tlfd);
+
+            auto sctx = contract_tests::tls_contract_ctx(TLS1_3_VERSION, true, cert, key);
+            SSL_CTX_set_num_tickets(sctx.get(), 0);
+            std::shared_ptr<TlsTransport> srv_tr;
+            std::thread srv_th([&]() {
+                srv_tr = TlsTransport::accept_server(sfd, sctx.get());
+            });
+
+            auto cctx = contract_tests::tls_contract_ctx(TLS1_3_VERSION, false, cert, key);
+            bssl::UniquePtr<SSL> cli_ssl(SSL_new(cctx.get()));
+            assert(cli_ssl && SSL_set_fd(cli_ssl.get(), cfd) == 1);
+            assert(SSL_set_tlsext_host_name(cli_ssl.get(), "localhost") == 1);
+            assert(SSL_connect(cli_ssl.get()) == 1);
+            srv_th.join();
+            assert(srv_tr != nullptr);
+            srv_tr->set_read_timeout_ms(3000);
+
+            for (int i = 0; i < 40; ++i) {
+                if (SSL_write(cli_ssl.get(), nullptr, 0) < 0) break;
+            }
+            uint8_t out = 0;
+            assert(srv_tr->read_some(&out, 1) < 0);
+            srv_tr->close();
+            cli_ssl.reset();
+            ::close(cfd);
+        }
+
+        // 2b. ShadowTlsV2Transport and ShadowTlsV3Transport reject >32 consecutive empty records.
+        {
+            int sv[2]{-1, -1};
+            assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+            ShadowTlsV2Transport v2_rx(sv[0]);
+            const uint8_t empty_v2[5] = {23, 0x03, 0x03, 0x00, 0x00};
+            for (int i = 0; i < 33; ++i) {
+                assert(fd_write_all(sv[1], empty_v2, sizeof empty_v2));
+            }
+            uint8_t out = 0;
+            assert(v2_rx.read_some(&out, 1) < 0);
+            ::close(sv[1]);
+        }
+        {
+            int sv[2]{-1, -1};
+            assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+            std::array<uint8_t, 32> rnd{};
+            HmacSha1 rmac("pw", rnd, uint8_t('C'));
+            HmacSha1 wmac("pw", rnd, uint8_t('C'));
+            ShadowTlsV3Transport v3_rx(sv[0], rmac, HmacSha1("pw", rnd, uint8_t('S')));
+            for (int i = 0; i < 33; ++i) {
+                auto tag = wmac.tag4();
+                wmac.update(tag.data(), tag.size());
+                const uint8_t empty_v3[9] = {23, 0x03, 0x03, 0x00, 0x04,
+                                             tag[0], tag[1], tag[2], tag[3]};
+                assert(fd_write_all(sv[1], empty_v3, sizeof empty_v3));
+            }
+            uint8_t out = 0;
+            assert(v3_rx.read_some(&out, 1) < 0);
+            ::close(sv[1]);
+        }
+    }
+
+    // ShadowTLS hardening regressions:
+    //   1. ShadowTLS v1 has no byte-by-byte SHA-256(password) prefix oracle, falls back on
+    //      <32-byte TLS 1.2 ChaCha20-Poly1305 records, and closes promptly on mid-handshake EOF.
+    //   2. ShadowTLS v2 preserves partial TLS record bytes on fallback and forwards short
+    //      non-TLS probes without waiting for 5 bytes.
+    //   3. Module config validation rejects invalid security and out-of-range ShadowTLS versions.
+    {
+        using namespace anytls_internal;
+        DecoyTlsServer decoy;
+        assert(decoy.start(cert, key));
+
+        Stats st1;
+        Outbound ob1;
+        AnyTlsInbound in1("stls-v1-oracle", ob1, st1);
+        const std::string inner_pw = "v1-secret-pass";
+        assert(in1.add_user({"alice", inner_pw}));
+        ShadowTlsServerConfig sc1;
+        sc1.version = 1;
+        sc1.handshake_host = "127.0.0.1";
+        sc1.handshake_port = decoy.port;
+        uint16_t p1 = free_port();
+        assert(in1.listen_shadowtls("127.0.0.1", p1, sc1));
+
+        // 1a. 1-byte matching SHA-256 prefix vs 1-byte mismatching prefix both fall back
+        //     identically to the TLS 1.2 decoy server (< 1.5s) instead of hanging 15s on match.
+        auto pw_digest = sha256_bytes(inner_pw.data(), inner_pw.size());
+        auto probe_single_raw_byte_after_tls12 = [&](uint8_t raw_byte) -> int64_t {
+            SSL_CTX* cctx = SSL_CTX_new(TLS_client_method());
+            SSL_CTX_set_verify(cctx, SSL_VERIFY_NONE, nullptr);
+            SSL_CTX_set_min_proto_version(cctx, TLS1_2_VERSION);
+            SSL_CTX_set_max_proto_version(cctx, TLS1_2_VERSION);
+            int fd = dial_tcp_host("127.0.0.1", p1, nullptr, 3000);
+            assert(fd >= 0);
+            set_socket_timeouts(fd, 3000);
+            SSL* ssl = SSL_new(cctx);
+            SSL_set_fd(ssl, fd);
+            assert(SSL_connect(ssl) == 1);
+            // Drop SSL wrapper without close_notify and send a single raw byte on TCP.
+            SSL_free(ssl);
+            SSL_CTX_free(cctx);
+
+            const auto t0 = std::chrono::steady_clock::now();
+            // Send 5 raw bytes whose first byte matches/mismatches pw_digest[0] and whose
+            // remaining bytes form a non-TLS header `[b, 0xFF, 0xFF, 0x00, 0x00]` (< 32 bytes)
+            // so the decoy TLS 1.2 server immediately emits a fatal alert upon fallback.
+            const uint8_t probe[5] = {raw_byte, 0xFF, 0xFF, 0x00, 0x00};
+            assert(fd_write_all(fd, probe, sizeof probe));
+            uint8_t resp[64]{};
+            ssize_t got = fd_read_some(fd, resp, sizeof resp);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            ::close(fd);
+            assert(got > 0 && resp[0] == 21);  // Decoy TLS fatal alert received on both!
+            return elapsed_ms;
+        };
+
+        const int64_t match_ms = probe_single_raw_byte_after_tls12(pw_digest[0]);
+        const int64_t mismatch_ms =
+            probe_single_raw_byte_after_tls12(static_cast<uint8_t>(pw_digest[0] ^ 0xFF));
+        assert(match_ms < 2000 && mismatch_ms < 2000);
+
+        // 1b. <32-byte TLS 1.2 ChaCha20-Poly1305 record ("hi" = 5 + 2 + 16 = 23 wire bytes)
+        //     falls back transparently to the decoy server.
+        {
+            SSL_CTX* cctx = SSL_CTX_new(TLS_client_method());
+            SSL_CTX_set_verify(cctx, SSL_VERIFY_NONE, nullptr);
+            SSL_CTX_set_min_proto_version(cctx, TLS1_2_VERSION);
+            SSL_CTX_set_max_proto_version(cctx, TLS1_2_VERSION);
+            assert(SSL_CTX_set_strict_cipher_list(
+                       cctx, "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256") == 1);
+            int fd = dial_tcp_host("127.0.0.1", p1, nullptr, 3000);
+            assert(fd >= 0);
+            set_socket_timeouts(fd, 3000);
+            SSL* ssl = SSL_new(cctx);
+            SSL_set_fd(ssl, fd);
+            assert(SSL_connect(ssl) == 1);
+            assert(ssl_write_all(ssl, reinterpret_cast<const uint8_t*>("hi"), 2));
+            uint8_t reply[8]{};
+            assert(ssl_read_exact(ssl, reply, sizeof reply));
+            assert(std::memcmp(reply, "DECOY:hi", 8) == 0);
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            ::close(fd);
+            SSL_CTX_free(cctx);
+        }
+
+        // 1c. Mid-handshake client EOF on ShadowTLS v1 shuts down promptly without a 15s stall.
+        {
+            SSL_CTX* cctx = SSL_CTX_new(TLS_client_method());
+            SSL_CTX_set_min_proto_version(cctx, TLS1_2_VERSION);
+            SSL_CTX_set_max_proto_version(cctx, TLS1_2_VERSION);
+            SSL* ssl = SSL_new(cctx);
+            BIO* rbio = ::BIO_new(::BIO_s_mem());
+            BIO* wbio = ::BIO_new(::BIO_s_mem());
+            SSL_set_bio(ssl, rbio, wbio);
+            (void)SSL_connect(ssl);
+            size_t pend = ::BIO_ctrl_pending(wbio);
+            std::vector<uint8_t> ch(pend);
+            assert(::BIO_read(wbio, ch.data(), static_cast<int>(pend)) == static_cast<int>(pend));
+            SSL_free(ssl);
+            SSL_CTX_free(cctx);
+
+            const auto t0 = std::chrono::steady_clock::now();
+            int fd = dial_tcp_host("127.0.0.1", p1, nullptr, 3000);
+            assert(fd >= 0);
+            set_socket_timeouts(fd, 4000);
+            assert(fd_write_all(fd, ch.data(), ch.size()));
+            // Read first record (ServerHello), then half-close client write end mid-handshake.
+            uint8_t sh_hdr[5]{};
+            assert(fd_read_exact(fd, sh_hdr, 5));
+            std::vector<uint8_t> sh_body((size_t(sh_hdr[3]) << 8) | sh_hdr[4]);
+            assert(fd_read_exact(fd, sh_body.data(), sh_body.size()));
+            assert(::shutdown(fd, SHUT_WR) == 0);
+            uint8_t drain[4096];
+            while (fd_read_some(fd, drain, sizeof drain) > 0) {}
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            ::close(fd);
+            assert(elapsed_ms < 3000);
+        }
+
+        // 2. ShadowTLS v2 fallback preserves partial TLS record bytes & short non-TLS probes.
+        {
+            int raw_lfd = bind_tcp_listener("127.0.0.1", 0);
+            assert(raw_lfd >= 0);
+            sockaddr_in baddr{};
+            socklen_t blen = sizeof baddr;
+            assert(::getsockname(raw_lfd, reinterpret_cast<sockaddr*>(&baddr), &blen) == 0);
+            uint16_t raw_decoy_port = ntohs(baddr.sin_port);
+
+            Stats st2;
+            Outbound ob2;
+            AnyTlsInbound in2("stls-v2-partial", ob2, st2);
+            assert(in2.add_user({"alice", "inner"}));
+            ShadowTlsServerConfig sc2;
+            sc2.version = 2;
+            sc2.password = "outer-v2";
+            sc2.handshake_host = "127.0.0.1";
+            sc2.handshake_port = raw_decoy_port;
+            uint16_t p2 = free_port();
+            assert(in2.listen_shadowtls("127.0.0.1", p2, sc2));
+
+            // 2a. Short 2-byte non-TLS probe ("G\n") forwards immediately (< 2s) without waiting
+            //     15s for 5 TLS header bytes.
+            std::thread raw_srv1([&]() {
+                int dfd = ::accept(raw_lfd, nullptr, nullptr);
+                assert(dfd >= 0);
+                set_socket_timeouts(dfd, 3000);
+                uint8_t got[2]{};
+                assert(fd_read_exact(dfd, got, 2));
+                assert(got[0] == 'G' && got[1] == '\n');
+                assert(fd_write_all(dfd, reinterpret_cast<const uint8_t*>("HTTP-ERR"), 8));
+                ::close(dfd);
+            });
+            const auto t0 = std::chrono::steady_clock::now();
+            int c1 = dial_tcp_host("127.0.0.1", p2, nullptr, 3000);
+            assert(c1 >= 0);
+            set_socket_timeouts(c1, 3000);
+            assert(fd_write_all(c1, reinterpret_cast<const uint8_t*>("G\n"), 2));
+            uint8_t rep1[8]{};
+            assert(fd_read_exact(c1, rep1, sizeof rep1));
+            assert(std::memcmp(rep1, "HTTP-ERR", 8) == 0);
+            ::close(c1);
+            raw_srv1.join();
+            assert(std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count() < 2000);
+
+            // 2b. Valid initial ClientHello record followed by a truncated TLS record + SHUT_WR
+            //     forwards the complete truncated record bytes to the decoy server intact.
+            //     Also reply with a coalesced TLS 1.2 [ServerHello (no extensions) || Certificate]
+            //     record to exercise bounded ServerHello extension parsing.
+            std::vector<uint8_t> ch_rec = {22, 0x03, 0x01, 0x00, 0x2d,
+                                           0x01, 0x00, 0x00, 0x29, 0x03, 0x03};
+            ch_rec.insert(ch_rec.end(), 32, 0x11);
+            ch_rec.insert(ch_rec.end(), {0x00, 0x00, 0x02, 0x00, 0x2f, 0x01, 0x00});
+            assert(ch_rec.size() == 5 + 0x2d);
+            const std::vector<uint8_t> truncated_rec = {22, 0x03, 0x03, 0x00, 0x40,
+                                                        0x10, 0xaa, 0xbb, 0xcc};
+
+            std::vector<uint8_t> decoy_received;
+            std::thread raw_srv2([&]() {
+                int dfd = ::accept(raw_lfd, nullptr, nullptr);
+                assert(dfd >= 0);
+                set_socket_timeouts(dfd, 3000);
+                uint8_t init_buf[50]{};
+                assert(fd_read_exact(dfd, init_buf, sizeof init_buf));
+                decoy_received.insert(decoy_received.end(), init_buf, init_buf + sizeof init_buf);
+
+                // Coalesced TLS 1.2 ServerHello (38B body, 0 extensions) + fake Certificate bytes
+                // that would mimic a TLS 1.3 supported_versions extension if over-read.
+                std::vector<uint8_t> sh_coalesced = {22, 0x03, 0x03, 0x00, 50,
+                                                     0x02, 0x00, 0x00, 38, 0x03, 0x03};
+                sh_coalesced.insert(sh_coalesced.end(), 32, 0x22);
+                sh_coalesced.insert(sh_coalesced.end(), {0x00, 0x00, 0x2f, 0x00});
+                // Trailing 8 bytes (start of next handshake msg) intentionally craft [0,6, 0,43, 0,2, 3,4].
+                sh_coalesced.insert(sh_coalesced.end(),
+                                    {0x00, 0x06, 0x00, 43, 0x00, 0x02, 0x03, 0x04});
+                assert(sh_coalesced.size() == 5 + 50);
+                assert(fd_write_all(dfd, sh_coalesced.data(), sh_coalesced.size()));
+
+                uint8_t rem_buf[64]{};
+                for (;;) {
+                    ssize_t n = fd_read_some(dfd, rem_buf, sizeof rem_buf);
+                    if (n <= 0) break;
+                    decoy_received.insert(decoy_received.end(), rem_buf, rem_buf + n);
+                }
+                ::close(dfd);
+            });
+
+            int c2 = dial_tcp_host("127.0.0.1", p2, nullptr, 3000);
+            assert(c2 >= 0);
+            set_socket_timeouts(c2, 3000);
+            assert(fd_write_all(c2, ch_rec.data(), ch_rec.size()));
+            uint8_t sh_sink[55]{};
+            assert(fd_read_exact(c2, sh_sink, sizeof sh_sink));
+            assert(fd_write_all(c2, truncated_rec.data(), truncated_rec.size()));
+            assert(::shutdown(c2, SHUT_WR) == 0);
+            uint8_t eof_sink[16]{};
+            while (fd_read_some(c2, eof_sink, sizeof eof_sink) > 0) {}
+            ::close(c2);
+            raw_srv2.join();
+            ::close(raw_lfd);
+
+            std::vector<uint8_t> expected_all = ch_rec;
+            expected_all.insert(expected_all.end(), truncated_rec.begin(), truncated_rec.end());
+            assert(decoy_received == expected_all);
+        }
+
+        // 3. Module JSON validation rejects wrapped/invalid versions, missing ShadowTLS passwords,
+        //    and unsupported security modes without leaking credentials.
+        {
+            const auto& mod = kerlico::modules::anytls();
+            Stats mstats;
+            Outbound mout;
+            std::string err;
+
+            InboundSpec bad_in;
+            bad_in.tag = "bad-in";
+            bad_in.protocol = "anytls";
+            bad_in.listen = "127.0.0.1";
+            bad_in.port = free_port();
+            bad_in.accounts = {{"alice", "top-secret-pw", {}}};
+
+            bad_in.settings = json{{"security", "none"}};
+            assert(!mod.make_inbound(bad_in, mout, mstats, err) && !err.empty());
+
+            // Version 257 must not truncate modulo 256 to ShadowTLS v1.
+            bad_in.settings = json{
+                {"shadowtls",
+                 {{"version", 257}, {"handshakeServer", "127.0.0.1:443"}}}};
+            err.clear();
+            assert(!mod.make_inbound(bad_in, mout, mstats, err) &&
+                   err == "unsupported shadowtls version");
+
+            LandingSpec bad_land;
+            bad_land.name = "bad-land";
+            bad_land.protocol = "anytls";
+            bad_land.address = "127.0.0.1";
+            bad_land.port = 8443;
+
+            bad_land.settings = json{{"password", "secret-land-pw"}, {"security", "none"}};
+            err.clear();
+            assert(!mod.make_landing(bad_land, err) && err == "unsupported security");
+
+            // Version 256 must not truncate modulo 256 to plain TLS (version 0).
+            bad_land.settings = json{
+                {"password", "secret-land-pw"},
+                {"shadowtls", {{"version", 256}, {"password", "secret-outer-pw"}}}};
+            err.clear();
+            assert(!mod.make_landing(bad_land, err) && err == "unsupported shadowtls version");
+
+            // ShadowTLS v3 landing without outer password must fail at setup without leaking secrets.
+            bad_land.settings = json{
+                {"password", "secret-land-pw"},
+                {"shadowtls", {{"version", 3}}}};
+            err.clear();
+            assert(!mod.make_landing(bad_land, err) && err == "shadowtls password is required");
+            assert(err.find("secret-land-pw") == std::string::npos);
+        }
     }
 
     std::printf("anytls inbound + landing + shadowtls v1/v2/v3 end-to-end tests ok\n");
